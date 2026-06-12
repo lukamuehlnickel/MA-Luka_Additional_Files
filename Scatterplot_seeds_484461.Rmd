@@ -1,0 +1,246 @@
+---
+title: "Scatterplot_seeds"
+author: "Luka Mühlnickel"
+date: "2025-11-19"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+library(tidyverse)
+library(matsim)
+library(sf)
+library(leaflet)
+library(maptiles)
+library(ggrepel)
+```
+
+
+```{r cars}
+seeds <- c("0884", "1337", "1889", "3181", "3759", "4711", "5569", "5822", "6593", "6807", "7059", "7384")
+#seeds <- c("u5plus_6.4", "u5plus_smq")
+
+directory <- "D:/masterarbeit_output/vergleich_seeds"
+
+path_run_base <- "D:/masterarbeit_output/vergleich_seeds"
+#path_run_base <- "D:/masterarbeit_output/u5_plus"
+
+setwd("C:/Users/lukam/OneDrive/Uni/00_Masterarbeit/data/R-Analyse")
+```
+
+## Including Plots
+
+You can also embed plots, for example:
+
+```{r pressure, echo=FALSE}
+analyze_seed <- function(seed, base_dir) {
+  # Pfade
+  base_path   <- file.path(base_dir, seed, "base")
+  #modifiy this section for old policy case
+  policy_path <- file.path(base_dir, seed, "policy")
+
+  # Dateien
+  f_persons_base   <- file.path(base_path,   "berlin-v6.4.output_persons.csv.gz")
+  f_persons_policy <- file.path(policy_path, "berlin-v6.4.output_persons.csv.gz")
+
+  # Einfache Existenzprüfung (optional, aber hilfreich)
+  files_ok <- all(file.exists(c(f_persons_base, f_persons_policy)))
+  if (!files_ok) {
+    warning(sprintf("Seed %s: Mindestens eine Datei fehlt – Seed wird übersprungen.", seed))
+    return(NULL)
+  }
+
+  # Einlesen
+  persons_base_case   <- read_output_persons(f_persons_base)
+  persons_policy_case <- read_output_persons(f_persons_policy)
+  
+  persons_joined <- persons_base_case %>% 
+  left_join(persons_policy_case, by=c("person"), suffix=c(".base", ".policy")) %>% 
+  filter(grepl("^berlin.+", person) | grepl("^dng.+", person) | grepl("^smq.+", person) | grepl("^bb.+", person))
+  
+  score_sum_base                <- sum(persons_joined$executed_score.base, na.rm = TRUE)
+  score_sum_policy                <- sum(persons_joined$executed_score.policy, na.rm = TRUE)
+  
+  
+  tibble(
+    seed = seed,
+    score_base = score_sum_base,
+    score_policy = score_sum_policy
+  )
+}
+```
+
+```{r}
+all_results <- list()
+
+for (s in seeds) {
+  cat("Verarbeite Seed:", s, "...\n")
+  res <- analyze_seed(s, path_run_base)
+
+  if (is.null(res)) next
+
+  all_results[[s]] <- res
+}
+
+results_all <- bind_rows(all_results)
+```
+
+```{r}
+# Saldo (policy - base)
+results_all <- results_all %>%
+  mutate(direction = if_else(score_policy > score_base,
+                             "positiv", "negativ"))
+
+# Long-Format
+results_all_long <- results_all %>%
+  pivot_longer(cols = c(score_base, score_policy),
+               names_to = "kategorie",
+               values_to = "score") %>%
+  mutate(
+    # Namen für die x-Achse
+    kategorie = recode(kategorie,
+                       "score_base"   = "base",
+                       "score_policy" = "policy"),
+    # Reihenfolge auf der x-Achse
+    kategorie = factor(kategorie, levels = c("base", "policy"))
+  )
+
+# Plot
+plot <-    ggplot(results_all_long,
+           aes(x = kategorie,
+               y = score,
+               group = seed,
+               color = direction)) +
+            geom_point() +
+            geom_line() +
+            geom_text_repel(
+              data = results_all_long %>% filter(kategorie == "policy"),
+              aes(label = seed),
+              nudge_x   = 0.1,     
+              direction = "y",       
+              show.legend = FALSE,  
+              size = 3
+            ) +
+            stat_summary(                          # Mittelwert je Kategorie als kleiner schwarzer Balken
+              data = results_all_long,
+              inherit.aes = FALSE,                 # keine Farb-Aesthetics erben
+              aes(x = kategorie, y = score),
+              fun.min = mean,
+              fun = mean,
+              fun.max = mean,
+              geom = "errorbar",
+              color = "black",
+              width = 0.3,                         # Breite des Balkens
+              size = 1                             # Liniendicke
+            ) +
+            scale_color_manual(values = c("positiv" = "blue", "negativ" = "red")) +
+            labs(
+              x = "Kategorie",
+              y = "Score",
+              color = "Saldo"
+            ) +
+            theme_minimal()
+
+plot
+#ggsave("bilder/2026_scatterplot_seeds_tegel_bahn.png", plot = plot, dpi = 300)
+```
+
+
+
+```{r}
+results_all_long <- results_all %>%
+  pivot_longer(
+    cols = c(score_base, score_policy),
+    names_to = "kategorie",
+    values_to = "score"
+  ) %>%
+  mutate(
+    kategorie = recode(
+      kategorie,
+      "score_base"   = "base",
+      "score_policy" = "policy"
+    ),
+    kategorie = factor(kategorie, levels = c("base", "policy"))
+  ) %>%
+  group_by(kategorie) %>%
+  mutate(
+    mean_score     = mean(score, na.rm = TRUE),         # Mittelwert je Kategorie
+    dist_to_mean   = abs(score - mean_score)            # Abstand zum Mittelwert
+  ) %>%
+  ungroup()
+
+results_all_long <- results_all_long %>%
+  group_by(kategorie) %>%
+  arrange(dist_to_mean, .by_group = TRUE) %>%  # innerhalb jeder Kategorie sortieren
+  mutate(
+    rank_dist = row_number()                   # 1 = kleinster Abstand
+  ) %>%
+  ungroup()
+
+results_all_long %>%
+  arrange(kategorie, rank_dist) %>%
+  select(seed, kategorie, score, mean_score, dist_to_mean, rank_dist)
+
+#seed 7384 wird ausgewählt
+
+write_csv2(results_all_long, "./scores_seeds_tegel_bahn.csv")
+```
+
+
+```{r}
+compute_benefit <- function(persons_joined, upscale_factor = 1, days_per_year = 365) {
+  
+  avg_income <- persons_joined %>%
+    filter(!is.na(income.base)) %>%
+    summarise(avg = mean(income.base)) %>%
+    pull(avg)
+  
+  # Monetarisierung
+  persons_mon <- persons_joined %>%
+    mutate(
+      marginal_utility_of_money = ifelse(!is.na(income.base) & income.base != 0,
+                                         avg_income / income.base, NA_real_),
+      score_diff_monetarized = ifelse(!is.na(marginal_utility_of_money),
+                                      score_diff / marginal_utility_of_money, NA_real_)
+    )
+  
+  # Kennzahlen
+  score_diff_avg               <- mean(persons_mon$score_diff, na.rm = TRUE)
+  score_diff_monetarized_avg   <- mean(persons_mon$score_diff_monetarized, na.rm = TRUE)
+  monetized_sum                <- sum(persons_mon$score_diff_monetarized, na.rm = TRUE)
+  
+  benefit_per_day  <- monetized_sum * upscale_factor
+  benefit_per_year <- benefit_per_day * days_per_year
+  
+  tibble(
+    avg_income = avg_income,
+    score_diff_avg = score_diff_avg,
+    score_diff_monetarized_avg = score_diff_monetarized_avg,
+    monetized_sum = monetized_sum,
+    benefit_per_day = benefit_per_day,
+    benefit_per_year = benefit_per_year
+  )
+}
+```
+
+```{r}
+#base case seed 7384
+#policy seed 7384
+
+path_run_base <- "D:/masterarbeit_output/vergleich_seeds/7384/base"
+path_run_policy <- "D:/masterarbeit_output/vergleich_seeds/7384/u5plus"
+
+persons_base_1337 <- read_output_persons(paste(path_run_base, "/berlin-v6.4.output_persons.csv.gz", sep=""))
+persons_policy_4711 <- read_output_persons(paste(path_run_policy, "/berlin-v6.4.output_persons.csv.gz", sep=""))
+```
+
+
+```{r}
+#Benefits Berlin-Scenario Total
+persons_joined_total <- persons_base_1337 %>% 
+  left_join(persons_policy_4711, by=c("person"), suffix=c(".base", ".policy")) %>% 
+  filter(grepl("^berlin.+", person) | grepl("^dng.+", person) | grepl("^smq.+", person) | grepl("^bb.+", person)) %>% # filter out freight drivers
+  mutate(score_diff = executed_score.policy - executed_score.base)
+
+compute_benefit(persons_joined_total, 10, 365)
+```
+

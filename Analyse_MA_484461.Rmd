@@ -1,0 +1,2919 @@
+---
+title: "Analyse_NKA_händisch"
+author: "Luka Mühlnickel"
+date: "2026-02-17"
+output: html_document
+---
+# Vorbereitung - Libaries und Simulationsergebnisse einlesen
+
+
+```{r setup}
+library(tidyverse)
+library(matsim)
+library(sf)
+library(leaflet)
+#install.packages("leaflet.extras")
+library(leaflet.extras)
+library(maptiles)
+library(viridis)
+library(ggalluvial)
+#install.packages("ggbreak")
+library(ggbreak)
+library(hexbin)
+library(scales)
+
+setwd("~/Documents/OneDrive/Uni/00_Masterarbeit/data/R-Analyse")
+```
+
+
+```{r read_data}
+#base6.4: "/Users/lukamuhlnickel/Documents/Output Masterarbeit/control/base"
+#policy6.4: "/Users/lukamuhlnickel/Documents/Output Masterarbeit/control/policy"
+#smq: "/Users/lukamuhlnickel/Documents/Output Masterarbeit/Vergleich_Seeds/4711/base"
+#smq policy: "/Users/lukamuhlnickel/Documents/Output Masterarbeit/Vergleich_Seeds/4711/u5plus_new"
+
+
+path_run_base <- "/Users/lukamuhlnickel/Documents/Output Masterarbeit/Vergleich_Seeds/4711/base"
+path_run_policy <- "/Users/lukamuhlnickel/Documents/Output Masterarbeit/Vergleich_Seeds/4711/u5plus_new"
+
+persons_base_case <- read_output_persons(paste(path_run_base, "/berlin-v6.4.output_persons.csv.gz", sep=""))
+persons_policy_case <- read_output_persons(paste(path_run_policy, "/berlin-v6.4.output_persons.csv.gz", sep=""))
+legs_base_case <- read_delim(paste(path_run_base, "/berlin-v6.4.output_legs.csv.gz", sep=""), delim=";")
+legs_policy_case <- read_delim(paste(path_run_policy, "/berlin-v6.4.output_legs.csv.gz", sep=""), delim=";")
+trips_base <- read_output_trips(paste(path_run_base, "/berlin-v6.4.output_trips.csv.gz", sep = ""))
+trips_policy <- read_output_trips(paste(path_run_policy, "/berlin-v6.4.output_trips.csv.gz", sep = ""))
+
+upscale_factor <- 10
+
+#Spatial data
+lor_ber =st_read("./spatial/lor_berlin_2021/LOR_2023-01-01_PLR_EPSG_25833_nur_ID.shp") %>%
+    st_transform(25832)
+
+buffer_newU5 <- st_read("./spatial/new_u5_puffer.gpkg")
+
+u5_linie <- st_read("./spatial/u5plus_verlauf.gpkg")
+
+u5_stations <- st_read("./spatial/U5-Stations.gpkg")
+```
+# Funktionen
+
+```{r}
+calc_modal_split_policy <- function(trip_data) {
+  # Calculate the modal split
+  modal_split <- trip_data %>%
+    group_by(main_mode.policy) %>%
+    summarise(count = n()) %>%
+    mutate(percentage = count / sum(count) * 100) %>%
+    st_drop_geometry()
+  
+  return(modal_split)}
+
+calc_modal_split_base <- function(trip_data) {
+  # Calculate the modal split
+  modal_split <- trip_data %>%
+    group_by(main_mode.base) %>%
+    summarise(count = n()) %>%
+    mutate(percentage = count / sum(count) * 100) %>%
+    st_drop_geometry()
+  
+  return(modal_split)}
+
+#Persons Total
+persons_joined <- persons_base_case %>% 
+  left_join(persons_policy_case, by=c("person"), suffix=c(".base", ".policy")) %>% 
+  filter(grepl("^berlin.+", person) | grepl("^dng.+", person) | grepl("^smq.+", person) | grepl("^bb.+", person)) %>% # filter out freight drivers
+  mutate(score_diff = executed_score.policy - executed_score.base)
+
+# Average Income für die Funktionen notwendig
+avg_income <- persons_joined %>%
+  filter(!is.na(income.base)) %>%
+  summarise(avg = mean(income.base)) %>%
+  pull(avg)
+
+calc_scores <- function(joined_persons){
+  
+# Monetarisierung
+persons_mon <- joined_persons %>%
+    mutate(
+    marginal_utility_of_money = ifelse(!is.na(income.base) & income.base != 0,
+                                         avg_income / income.base, NA_real_),
+    score_base_monetarized = ifelse(!is.na(marginal_utility_of_money),
+                                      executed_score.base / marginal_utility_of_money, NA_real_),
+    score_policy_monetarized = ifelse(!is.na(marginal_utility_of_money),
+                                      executed_score.policy / marginal_utility_of_money, NA_real_)
+    )
+
+scores <- persons_mon %>%
+  summarise(
+  anzahl_upscaled = n()*upscale_factor,
+  score_base = sum(executed_score.base) * upscale_factor,
+  score_base_mon = sum(score_base_monetarized) * upscale_factor,
+  score_policy = sum(executed_score.policy) * upscale_factor,
+  score_policy_mon = sum(score_policy_monetarized)* upscale_factor
+  )
+return(scores)
+}
+
+# Reisezeiten
+calc_trav_times <- function(trips_data){
+  times <- trips_data %>%
+  summarise(
+    anzahl_upscaled = n() *upscale_factor,
+    total_trav_time_base = sum(trav_time.base, na.rm = TRUE) *upscale_factor,
+    total_trav_time_base_h = as.numeric(sum(trav_time.base, na.rm = TRUE), units = "hours"),
+    total_trav_time_base_h_upscaled = as.numeric(sum(trav_time.base, na.rm = TRUE), units = "hours") *upscale_factor,
+    total_trav_time_policy = sum(trav_time.policy, na.rm = TRUE) *upscale_factor,
+    total_trav_time_policy_h = as.numeric(sum(trav_time.policy, na.rm = TRUE), units = "hours"),
+    total_trav_time_policy_h_upscaled = as.numeric(sum(trav_time.policy, na.rm = TRUE), units = "hours") *upscale_factor
+    )
+  return(times)
+}
+```
+
+
+# Monetarisierter Nutzen
+
+```{r}
+#Benefits Berlin-Scenario Total
+persons_joined <- persons_base_case %>% 
+  left_join(persons_policy_case, by=c("person"), suffix=c(".base", ".policy")) %>% 
+  filter(grepl("^berlin.+", person) | grepl("^dng.+", person) | grepl("^smq.+", person) | grepl("^bb.+", person)) %>% # filter out freight drivers
+  mutate(score_diff = executed_score.policy - executed_score.base)
+
+avg_income <- persons_joined %>%
+  filter(!is.na(income.base)) %>%
+  summarise(avg = mean(income.base)) %>%
+  pull(avg)
+
+# Monetarisierung
+persons_mon <- persons_joined %>%
+    mutate(
+    marginal_utility_of_money = ifelse(!is.na(income.base) & income.base != 0,
+                                         avg_income / income.base, NA_real_),
+    score_base_monetarized = ifelse(!is.na(marginal_utility_of_money),
+                                      executed_score.base / marginal_utility_of_money, NA_real_),
+    score_policy_monetarized = ifelse(!is.na(marginal_utility_of_money),
+                                      executed_score.policy / marginal_utility_of_money, NA_real_),
+    score_diff_monetarized = score_policy_monetarized - score_base_monetarized
+    )
+  
+# Kennzahlen
+monetized_sum_base                <- sum(persons_mon$score_base_monetarized, na.rm = TRUE)
+monetized_sum_policy                <- sum(persons_mon$score_policy_monetarized, na.rm = TRUE)
+
+monetized_sum_base
+monetized_sum_policy
+
+sum(persons_joined$executed_score.base)
+sum(persons_joined$executed_score.policy)
+```
+```{r}
+calc_scores(persons_joined)
+```
+
+
+```{r}
+#Delim Region
+
+persons_sf <- persons_mon %>%
+  filter(!is.na(first_act_x.policy), !is.na(first_act_y.policy)) %>%
+  st_as_sf(coords = c("first_act_x.policy", "first_act_y.policy"),
+           crs = 25832,
+           remove = FALSE)
+
+u_bahn_puffer = st_read("./spatial/U5plus_puffer.gpkg")
+#  - st_within: strikt "innen" (Randpunkte fallen raus)
+#  - st_intersects: inkl. Randpunkte
+#  - st_covered_by: innen ODER am Rand (häufig praktisch)
+persons_delim <- st_filter(persons_sf, u_bahn_puffer, .predicate = st_covered_by)
+
+monetized_sum_base_delim                <- sum(persons_delim$score_base_monetarized, na.rm = TRUE)
+monetized_sum_policy_delim                <- sum(persons_delim$score_policy_monetarized, na.rm = TRUE)
+
+monetized_sum_base_delim
+monetized_sum_policy_delim
+```
+
+
+# Reisezeiten
+
+```{r}
+trips_joined <- trips_base %>%
+  left_join(trips_policy, by = c("trip_id"), suffix=c(".base", ".policy")) %>%
+  filter(grepl("^berlin.+", trip_id) | grepl("^dng.+", trip_id) | grepl("^smq.+", trip_id) | grepl("^bb.+", trip_id)) %>% # filter out freight drivers
+  mutate(time_diff = trav_time.policy - trav_time.base)
+
+legs_u5 = legs_policy_case %>% filter(str_starts(transit_line,"U5---25941"))
+```
+
+```{r}
+#Total travel time (pt users) base and policy
+base_pt_times <- trips_joined %>%
+  filter(main_mode.base == "pt") %>%
+  summarise(
+    total_trav_time_base = sum(trav_time.base, na.rm = TRUE),
+    total_trav_time_base_h = as.numeric(sum(trav_time.base, na.rm = TRUE), units = "hours"))
+
+policy_pt_times <- trips_joined %>%
+  filter(main_mode.policy == "pt") %>%
+  summarise(
+    total_trav_time_policy = sum(trav_time.policy, na.rm = TRUE),
+    total_trav_time_policy_h = as.numeric(sum(trav_time.policy, na.rm = TRUE), units = "hours"))
+
+```
+
+```{r}
+#grepl("-dng.+", trip_id)
+trips_all <- unique(trips_joined$trip_id)
+
+trips_remaining_pt <- trips_joined %>%
+  filter(grepl("pt", modes.base) & grepl("pt", modes.policy))
+
+trips_remaining <- unique(trips_remaining_pt$trip_id)
+persons_remaining <-  unique(trips_remaining_pt$person.base)
+
+trips_new_pt_former_car <- trips_joined %>%
+  filter(!grepl("pt", modes.base) & grepl("car", modes.base) & grepl("pt", modes.policy))
+
+trips_former_car <- unique(trips_new_pt_former_car$trip_id)
+persons_former_car <- unique(trips_new_pt_former_car$person.base)
+
+trips_new_pt_former_other <- trips_joined %>%
+  filter(!grepl("pt", modes.base) & !grepl("car", modes.base) & grepl("pt", modes.policy))
+
+trips_former_non_car <- unique(trips_new_pt_former_other$trip_id)
+persons_former_non_car <- unique(trips_new_pt_former_other$person.base)
+
+
+trips_other <- trips_joined %>%
+  anti_join(trips_remaining_pt, by = c("trip_id")) %>%
+  anti_join(trips_new_pt_former_car, by = c("trip_id")) %>%
+  anti_join(trips_new_pt_former_other, by = c("trip_id"))
+
+trips_other_persons <- unique(trips_other$trip_id)
+persons_other <- unique(trips_other$person.base)
+
+calc_trav_times(trips_joined)
+calc_trav_times(trips_remaining_pt)
+calc_trav_times(trips_new_pt_former_car)
+calc_trav_times(trips_new_pt_former_other)
+calc_trav_times(trips_other)
+
+length(persons_remaining)
+length(persons_former_car)
+length(persons_former_non_car)
+length(persons_other)
+
+persons_test <- c(persons_remaining, persons_former_car, persons_former_non_car, persons_other)
+persons_test <- c(persons_remaining, persons_other)
+
+sum(duplicated(persons_test))
+
+```
+```{r}
+
+```
+
+
+```{r}
+#crosstable with combinations of changes
+change_modes <- table(trips_other$main_mode.base, trips_other$main_mode.policy)
+
+#crosstable to dataframe
+mode_change_df <- as.data.frame(change_modes)
+
+custom_colors <- c("car" = "#e22614", "ride" = "#ed8013", "pt" = "#0b804a", "bike" = "#01588e", "walk" = "#0ca1db")
+
+#Because "geom_text" didnt work, we used the lode format to plot our diagram
+mode_change_lodes <- to_lodes_form(mode_change_df, axes = 1:2)
+```
+```{r}
+change_modes_10 <- change_modes *10
+change_modes
+change_modes_10
+
+```
+```{r}
+#crosstable with combinations of changes
+change_modes <- table(trips_joined$main_mode.base, trips_joined$main_mode.policy)
+
+change_modes_10 <- change_modes *10
+change_modes
+change_modes_10
+```
+
+
+```{r}
+#crosstable to dataframe
+mode_change_df <- as.data.frame(change_modes)
+#Because "geom_text" didnt work, we used the lode format to plot our diagram
+mode_change_lodes <- to_lodes_form(mode_change_df, axes = 1:2)
+
+ggplot(data = mode_change_lodes,
+       aes(x = x, stratum = stratum, alluvium = alluvium, y = Freq)) +
+  geom_alluvium(aes(fill = after_stat(stratum[x == 2]))) +  
+  geom_stratum(aes(fill = stratum)) +   
+  geom_text(stat = "stratum", 
+            aes(label = after_stat(stratum)), 
+            size = 5, color = "white") +
+  scale_fill_manual(values = custom_colors) +
+  scale_x_discrete(expand = c(0.15, 0.15)) +
+  theme_void() +
+  theme(legend.position = "none")+
+  labs(
+    title = "Mode changes Trips-other")
+```
+```{r}
+#crosstable with combinations of changes
+change_modes <- table(trips_joined$main_mode.base, trips_joined$main_mode.policy)
+
+dimnames(change_modes) <- list("Base Case" = rownames(change_modes),
+                               "Policy"    = colnames(change_modes))
+change_modes
+
+#crosstable to dataframe
+mode_change_df <- as.data.frame(change_modes)
+
+custom_colors <- c("car" = "#e22614", "ride" = "#ed8013", "pt" = "#0b804a", "bike" = "#01588e", "walk" = "#0ca1db")
+
+#Because "geom_text" didnt work, we used the lode format to plot our diagram
+mode_change_lodes <- to_lodes_form(mode_change_df, axes = 1:2)
+```
+
+```{r}
+ggplot(data = mode_change_lodes,
+       aes(x = x, stratum = stratum, alluvium = alluvium, y = Freq)) +
+  geom_alluvium(aes(fill = after_stat(stratum[x == 2]))) +  
+  geom_stratum(aes(fill = stratum)) +   
+  geom_text(stat = "stratum", 
+            aes(label = after_stat(stratum)), 
+            size = 5, color = "white") +
+  scale_fill_manual(values = custom_colors) +
+  scale_x_discrete(expand = c(0.15, 0.15)) +
+  theme_void() +
+  theme(legend.position = "none")+
+  labs(
+    title = "Mode changes all Trips")
+```
+
+
+```{r}
+reisezeit_other <- trips_other  %>%
+  group_by(main_mode.policy) %>%
+  summarise(
+    anzahl_upscaled = n()*upscale_factor,
+    avg_time_dif = mean(time_diff), 
+    sum_time_dif_h = sum(time_diff)/3600)
+
+sum(trips_other$trav_time.base)/3600
+sum(trips_other$trav_time.policy, na.rm = TRUE)/3600
+  
+reisezeit_other_stay <- trips_other  %>%
+  filter(main_mode.base == main_mode.policy) %>%
+  group_by(main_mode.policy) %>%
+  summarise(
+    anzahl_upscaled = n()*upscale_factor,
+    avg_time_dif = mean(time_diff), 
+    sum_time_dif_h = sum(time_diff)/3600)
+```
+```{r}
+#Personen, die am Tag mindesten einmal den ÖV Nutzen
+ov_persons_base <- trips_joined %>%
+  filter(grepl("pt", modes.base)) 
+
+ov_persons_base <- unique(ov_persons_base$person.base)
+
+ov_persons_policy <- trips_joined %>%
+  filter(grepl("pt", modes.policy))
+
+ov_persons_policy <- unique(ov_persons_policy$person.policy)
+  
+
+length(ov_persons_policy) - length(ov_persons_base)
+```
+
+## Reisezeiten der U5
+```{r}
+trips_u5_base <- trips_joined %>%
+  filter(trip_id %in% legs_base_u5$trip_id)
+
+trips_u5_plan <- trips_joined %>%
+  filter(trip_id %in% legs_policy_u5$trip_id)
+
+trips_u5_remaining <- trips_joined %>%
+  filter(trip_id %in% legs_policy_u5_remaining$trip_id)
+
+trips_u5_new <- trips_u5_plan %>%
+  filter(!trip_id %in% legs_policy_u5_remaining$trip_id)
+
+calc_trav_times(trips_u5_base)
+calc_trav_times(trips_u5_plan)
+calc_trav_times(trips_u5_remaining)
+calc_trav_times(trips_u5_new)
+
+sum(trips_u5_base$trav_time.base)/3600 * upscale_factor
+sum(trips_u5_plan$trav_time.policy)/3600 * upscale_factor
+sum(trips_u5_remaining$trav_time.policy)/3600 * upscale_factor
+sum(trips_u5_new$trav_time.policy)/3600 * upscale_factor
+
+mean(trips_u5_base$trav_time.base)/60
+mean(trips_u5_plan$trav_time.policy)/60
+mean(trips_u5_remaining$trav_time.policy)/60
+mean(trips_u5_new$trav_time.policy)/60
+
+
+```
+
+
+## Puffer Reisezeiten
+```{r source_persons}
+trips_list_buffer <- read_csv2("./spatial/buffer_trips.csv", col_names = FALSE)
+trips_list_buffer$trip_id<- paste(trips_list_buffer$X1, trips_list_buffer$X2, sep = "_")
+
+trips_list_new_buffer <- read_csv2("./spatial/buffer_trips_newU5.csv", col_names = FALSE)
+
+trips_list_new_buffer$trip_id<- paste(trips_list_new_buffer$X1, trips_list_new_buffer$X2, sep = "_")
+
+```
+
+
+
+```{r}
+#filter for legs of u5
+legs_u5_policy <- legs_policy_case %>%
+  filter(transit_line == "U5---25941")
+
+legs_u5_base <- legs_base_case %>%
+  filter(transit_line == "U5---25941")
+
+trips_new_U5 <- trips_joined %>%
+  filter(trip_id %in% legs_u5_policy$trip_id)
+```
+
+```{r}
+trips_buffer <- trips_joined %>%
+  filter(trip_id %in% trips_list_buffer$trip_id | trip_id %in% legs_u5_base$trip_id | trip_id %in% legs_u5$trip_id)
+
+trips_buffer_newU5 <- trips_joined %>%
+  filter(trip_id %in% trips_list_new_buffer$trip_id | trip_id %in% trips_new_U5$trip_id)
+```
+
+```{r}
+calc_trav_times(trips_buffer)
+calc_trav_times(trips_buffer_newU5)
+calc_trav_times(trips_new_U5)
+
+```
+```{r}
+#Trips für den großen Puffer (_b)
+trips_remaining_pt_b <- trips_buffer %>%
+  filter(grepl("pt", modes.base) & grepl("pt", modes.policy))
+
+trips_new_pt_former_car_b <- trips_buffer %>%
+  filter(!grepl("pt", modes.base) & grepl("car", modes.base) & grepl("pt", modes.policy))
+
+trips_new_pt_former_other_b <- trips_buffer %>%
+  filter(!grepl("pt", modes.base) & !grepl("car", modes.base) & grepl("pt", modes.policy))
+
+trips_other_b <- trips_buffer %>%
+  anti_join(trips_remaining_pt_b, by = c("trip_id")) %>%
+  anti_join(trips_new_pt_former_car_b, by = c("trip_id")) %>%
+  anti_join(trips_new_pt_former_other_b, by = c("trip_id"))
+
+calc_trav_times(trips_buffer)
+calc_trav_times(trips_remaining_pt_b)
+calc_trav_times(trips_new_pt_former_car_b)
+calc_trav_times(trips_new_pt_former_other_b)
+calc_trav_times(trips_other_b)
+```
+
+
+```{r}
+#Trips für den Puffer neu (_n)
+trips_remaining_pt_n <- trips_buffer_newU5 %>%
+  filter(grepl("pt", modes.base) & grepl("pt", modes.policy))
+
+trips_new_pt_former_car_n <- trips_buffer_newU5 %>%
+  filter(!grepl("pt", modes.base) & grepl("car", modes.base) & grepl("pt", modes.policy))
+
+trips_new_pt_former_other_n <- trips_buffer_newU5 %>%
+  filter(!grepl("pt", modes.base) & !grepl("car", modes.base) & grepl("pt", modes.policy))
+
+trips_other_n <- trips_buffer_newU5 %>%
+  anti_join(trips_remaining_pt_n, by = c("trip_id")) %>%
+  anti_join(trips_new_pt_former_car_n, by = c("trip_id")) %>%
+  anti_join(trips_new_pt_former_other_n, by = c("trip_id"))
+
+calc_trav_times(trips_buffer_newU5)
+calc_trav_times(trips_remaining_pt_n)
+calc_trav_times(trips_new_pt_former_car_n)
+calc_trav_times(trips_new_pt_former_other_n)
+calc_trav_times(trips_other_n)
+```
+
+```{r}
+#Testblock
+
+legs_remaining_pt_n <- legs_policy_case %>%
+  filter(trip_id %in% trips_remaining_pt_n$trip_id)
+
+legs_remaining_pt_n %>%
+  group_by(transit_line) %>%
+  summarise(n = n())
+
+legs_remaining_pt_n %>%
+  count(transit_line, sort = TRUE)
+```
+
+```{r}
+#Trips der genutzten U5 im policy case
+trips_remaining_pt_u <- trips_new_U5 %>%
+  filter(grepl("pt", modes.base) & grepl("pt", modes.policy))
+
+trips_new_pt_former_car_u <- trips_new_U5 %>%
+  filter(!grepl("pt", modes.base) & grepl("car", modes.base) & grepl("pt", modes.policy))
+
+trips_new_pt_former_other_u <- trips_new_U5 %>%
+  filter(!grepl("pt", modes.base) & !grepl("car", modes.base) & grepl("pt", modes.policy))
+
+trips_other_u <- trips_new_U5 %>%
+  anti_join(trips_remaining_pt_u, by = c("trip_id")) %>%
+  anti_join(trips_new_pt_former_car_u, by = c("trip_id")) %>%
+  anti_join(trips_new_pt_former_other_u, by = c("trip_id"))
+
+calc_trav_times(trips_new_U5)
+calc_trav_times(trips_remaining_pt_u)
+calc_trav_times(trips_new_pt_former_car_u)
+calc_trav_times(trips_new_pt_former_other_u)
+calc_trav_times(trips_other_u)
+```
+
+### Travel Times main_mode_group
+```{r}
+grouped_trips_policy <- trips_other %>%
+  group_by(main_mode.policy) %>%
+  summarise(total_trav_time_base_h = sum(trav_time.base)/3600,
+            total_trav_time_policy_h = sum(trav_time.policy)/3600)
+
+grouped_trips_base <- trips_other %>%
+  group_by(main_mode.base) %>%
+  summarise(total_trav_time_base_h = sum(trav_time.base, na.rm = TRUE)/3600,
+            total_trav_time_policy_h = sum(trav_time.policy, na.rm = TRUE)/3600)
+
+grouped_trips_same_mode <- trips_other %>%
+  filter(main_mode.base == main_mode.policy) %>%
+  group_by(main_mode.base) %>%
+    summarise(n = n(),
+              total_trav_time_base_h = sum(trav_time.base, na.rm = TRUE)/3600,
+              total_trav_time_policy_h = sum(trav_time.policy, na.rm = TRUE)/3600)
+```
+
+
+# Scores Puffer
+```{r}
+persons_buffer <- persons_joined %>%
+  semi_join(trips_buffer, join_by(person == person.policy)) 
+
+persons_buffer_new <- persons_joined %>%
+  semi_join(trips_buffer_newU5, join_by(person == person.policy)) 
+
+persons_u5_new <- persons_joined %>%
+  semi_join(trips_new_U5, join_by(person == person.policy))
+
+calc_scores(persons_joined)
+calc_scores(persons_buffer)
+calc_scores(persons_buffer_new)
+calc_scores(persons_u5_new)
+```
+
+## Score Analyse
+```{r}
+persons_grouped <- persons_joined %>%
+  group_by(prefix = substr(person, 1, 2)) %>%
+  summarise(n = n(),
+            avg_score_diff = mean(score_diff),
+            sum_score_diff = sum(score_diff))
+
+persons_joined_gr <- persons_joined %>%
+  mutate(prefix = substr(person, 1, 2))
+```
+
+```{r}
+ggplot(persons_joined_gr, aes(x = prefix, y = score_diff)) +
+  geom_boxplot() +
+  labs(
+    x = "Prefix",
+    y = "Score-Differenz",
+    title = "Score-Differenz nach Prefix"
+  )
+
+persons_joined_gr <- persons_joined_gr %>%
+  mutate(score_diff_z = as.numeric(scale(score_diff)))
+
+ggplot(persons_joined_gr, aes(x = prefix, y = score_diff_z)) +
+  geom_boxplot() +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  labs(
+    x = "Prefix",
+    y = "standardisierte Score-Differenz",
+    title = "Standardisierte Score-Differenz nach Prefix"
+  )
+```
+
+```{r}
+persons_remaining <- persons_joined %>%
+  filter(person %in% trips_remaining_pt$person.policy)
+
+
+calc_scores(persons_remaining)
+```
+## Score Analyse nach Wechslern
+```{r}
+modus_base <- trips_joined %>%
+  filter(!is.na(person.policy),
+         !is.na(main_mode.base)) %>%
+  count(person.policy, main_mode.base) %>%
+  group_by(person.policy) %>%
+  slice_max(n, n = 1, with_ties = FALSE) %>%
+  ungroup() %>%
+  rename(
+    person = person.policy,
+    modus_base = main_mode.base
+  )
+
+modus_policy <- trips_joined %>%
+  filter(!is.na(person.policy),
+         !is.na(main_mode.policy)) %>%
+  count(person.policy, main_mode.policy) %>%
+  group_by(person.policy) %>%
+  slice_max(n, n = 1, with_ties = FALSE) %>%
+  ungroup() %>%
+  rename(
+    person = person.policy,
+    modus_policy = main_mode.policy
+  )
+
+personen_modi <- modus_base %>%
+  left_join(modus_policy, by = "person") %>%
+  mutate(
+    wechsel = paste(modus_base, "→", modus_policy)
+  )
+
+score_modi <- persons_mon %>%
+  left_join(personen_modi, by = "person") %>%
+  filter(!is.na(wechsel))
+
+sum(is.na(score_modi$wechsel))
+```
+
+```{r}
+ggplot(score_modi,
+       aes(x = reorder(wechsel, score_diff_monetarized, median),
+           y = score_diff_monetarized)) +
+  geom_boxplot() +
+  coord_flip() +
+  theme_minimal() +
+  labs(
+    x = "Moduswechsel",
+    y = "Scoreänderung"
+  )
+
+score_wechseler_ergebnisse <- score_modi %>%
+  group_by(wechsel) %>%
+  summarise(
+    n = n()*upscale_factor,
+    mean_score = mean(score_diff_monetarized, na.rm = TRUE),
+    median_score = median(score_diff_monetarized, na.rm = TRUE),
+    sum_score = sum(score_diff_monetarized, na.rm = TRUE) * upscale_factor
+  ) %>%
+  arrange(desc(sum_score))
+
+score_wechseler_ergebnisse %>%
+  arrange(desc(mean_score))
+
+sum(score_wechseler_ergebnisse$sum_score)
+
+
+```
+
+```{r}
+plot <- ggplot(score_wechseler_ergebnisse,
+       aes(x = reorder(wechsel, sum_score),
+           y = sum_score,
+           fill = sum_score > 0)) +
+  geom_col() +
+  geom_text(
+    aes(label = scales::label_number(
+      accuracy = 1,
+      big.mark = ".",
+      decimal.mark = ","
+    )(sum_score)),
+    hjust = ifelse(score_wechseler_ergebnisse$sum_score > 0, -0.1, 1.1)
+  ) +
+  coord_flip(clip = "off") +
+  scale_y_continuous(
+    expand = expansion(mult = c(0.1, 0.15))
+  ) +
+  theme_minimal() +
+  labs(
+    x = "main_mode Bezugsfall -> Planfall",
+    y = "Aggregierte monetarisierte Scoredifferenzen"
+  ) +
+  guides(fill = "none")
+
+plot
+#ggsave("bilder/2026_Score_Gewinne_Verkehrsmodi.png", plot = plot, dpi = 300)
+```
+## Score Analyse LOR
+
+```{r}
++
+# 1) Trips -> Punkte, damit wir spatial join machen können
+persons_pts <- persons_mon %>%
+  st_as_sf(coords = c("home_x.policy", "home_y.policy"),
+           crs = 25832,
+           remove = FALSE,
+           na.fail = FALSE)
+
+# 2) LOR-ID an jeden Trip dranhängen
+#    (Geometrie bleibt die der Trips, aber die LOR-ID kommt als Attribut dazu)
+persons_pts <- st_join(persons_pts, lor_ber %>% dplyr::select(PLR_ID))  # Spaltenname anpassen
+```
+
+
+```{r}
+persons_export <- persons_pts %>%
+  st_drop_geometry()
+
+plr_score_diff <- persons_export %>%
+  group_by(PLR_ID) %>%
+  summarise(n = n(),
+            avg_score_diff = mean(score_diff),
+            avg_score_diff_monetarized = mean(score_diff_monetarized),
+            sum_score_diff = sum(score_diff),
+            sum_score_monetarized = sum(score_diff_monetarized),
+            avg_age = mean(age.policy))
+
+write_delim(
+  plr_score_diff,
+  file = "./spatial/persons_pts_lor.csv",
+  delim = ";"
+)
+```
+
+
+# Agents per Group
+```{r}
+sum(!is.na(persons_remaining))
+sum(!is.na(persons_former_car))
+sum(!is.na(persons_former_non_car))
+
+```
+
+```{r}
+trips_05 <- trips_joined %>%
+  filter(str_detect(person.policy, "bb_05c"))
+
+```
+
+# Analyse Schumacher Agenten
+
+```{r}
+#Persons und Trips für SMQ
+persons_smq <- persons_base_case %>% 
+  left_join(persons_policy_case, by=c("person"), suffix=c(".base", ".policy")) %>% 
+  filter(grepl("^dng.+", person) | grepl("^smq.+", person)) %>% # filter out freight drivers
+  mutate(score_diff = executed_score.policy - executed_score.base)
+
+trips_smq <- trips_base %>%
+  left_join(trips_policy, by = c("trip_id"), suffix=c(".base", ".policy")) %>%
+  filter(grepl("^dng.+", trip_id) | grepl("^smq.+", trip_id)) %>% # filter out freight drivers
+  mutate(time_diff = trav_time.policy - trav_time.base)
+```
+
+
+## Modal Split SMQ Agenten 
+
+```{r}
+modal_split_smq_policy <- calc_modal_split_policy(trips_smq)
+
+modal_split_smq_base <- calc_modal_split_base(trips_smq)
+
+plot_base <- ggplot(modal_split_smq_base, aes(x = "", y = percentage, fill = main_mode.base)) +
+  geom_col(width = 1) +
+  coord_polar(theta = "y") +
+  geom_text(
+    aes(label = paste0(round(percentage, 1), "%")),
+    position = position_stack(vjust = 0.5),
+    size = 4
+  ) +
+  scale_fill_manual(
+    values = c(
+      "walk" = "#6e40aa",
+      "bike" = "#df40a1",
+      "pt"   = "#6bf75c",
+      "car"  = "#ff704e",
+      "ride" = "#1cd9ab"
+    )
+  ) +
+  theme_void() +
+  labs(fill = "Verkehrsmittel")
+
+plot_base
+ggsave("bilder/2026_modal_split_smq_base.png", plot = plot_base, dpi = 300)
+
+
+plot_policy <- ggplot(modal_split_smq_policy, aes(x = "", y = percentage, fill = main_mode.policy)) +
+  geom_col(width = 1) +
+  coord_polar(theta = "y") +
+  geom_text(
+    aes(label = paste0(round(percentage, 1), "%")),
+    position = position_stack(vjust = 0.5),
+    size = 4
+  ) +
+  scale_fill_manual(
+    values = c(
+      "walk" = "#6e40aa",
+      "bike" = "#df40a1",
+      "pt"   = "#6bf75c",
+      "car"  = "#ff704e",
+      "ride" = "#1cd9ab"
+    )
+  ) +
+  theme_void() +
+  labs(fill = "Verkehrsmittel")
+
+plot_policy
+ggsave("bilder/2026_modal_split_smq_policy.png", plot = plot_policy, dpi = 300)
+```
+## räumliche Verortung der Trips von SMQ Agenten
+
+```{r}
+trips_sf_start_smq <- trips_smq %>%
+  filter(!is.na(start_x.policy), !is.na(start_y.policy)) %>%
+  st_as_sf(coords = c("start_x.policy", "start_y.policy"),
+           crs = 25832,
+           remove = FALSE)
+
+trips_sf_end_smq <- trips_smq %>%
+  filter(!is.na(end_x.policy), !is.na(end_y.policy)) %>%
+  st_as_sf(coords = c("end_x.policy", "end_y.policy"),
+           crs = 25832,
+           remove = FALSE)
+
+u7_linie <- st_read("./spatial/U7_verlauf.gpkg")
+u9_linie <- st_read("./spatial/U9_verlauf.gpkg")
+```
+
+```{r}
+# Für Leaflet in WGS84
+trips_start <- st_transform(trips_sf_start_smq, 4326)
+trips_end <- st_transform(trips_sf_end_smq, 4326)
+
+buffer <- st_transform(buffer_newU5, 4326)
+u5_line <- st_transform(u5_linie, 4326)
+
+u7 <- st_transform(u7_linie, 4326)
+u9 <- st_transform(u9_linie, 4326)
+
+u5_stations <- st_cast(u5_stations, "POINT")
+u5_stations <- st_transform(u5_stations, 4326)
+
+coords <- st_coordinates(trips_start)
+trips_start$lon <- coords[, 1]
+trips_start$lat <- coords[, 2]
+
+coords <- st_coordinates(trips_end)
+trips_end$lon <- coords[, 1]
+trips_end$lat <- coords[, 2]
+
+leaflet() %>%
+  # BasemapDE als WMS
+  addWMSTiles(
+    baseUrl = "https://sgx.geodatenzentrum.de/wms_basemapde",
+    layers  = "de_basemapde_web_raster_farbe",
+    options = WMSTileOptions(
+      format = "image/png",
+      transparent = FALSE,
+      version = "1.3.0"
+    ),
+    attribution = "© BKG, basemap.de"
+  ) %>%
+  # Heatmap darüber
+  addHeatmap(
+    data   = trips_start,
+    lng    = ~lon,
+    lat    = ~lat,
+    blur   = 30,
+    radius = 15,
+    max    = 0.05,
+    group  = "Tripstarts Entering New U5"
+  ) %>%
+  
+  # Heatmap 2: Gruppe B
+  addHeatmap(
+    data   = trips_end,
+    lng    = ~lon,
+    lat    = ~lat,
+    blur   = 30,
+    radius = 15,
+    max    = 0.05,
+    group  = "Tripsends Leaving New U5 B"
+  ) %>%
+    # Linie hinzufügen
+  addPolylines(
+    data   = u5_line,
+    group  = "Linie",
+    weight = 3,
+    color  = "red"
+  ) %>%
+      # Linie hinzufügen
+  addPolylines(
+    data   = u7,
+    group  = "Verlauf U7",
+    weight = 3,
+    color  = "#528dba"
+  ) %>%
+  
+  addPolylines(
+    data   = u9,
+    group  = "Verlauf U9",
+    weight = 3,
+    color  = "#f3791d"
+  ) %>%
+  
+  # Polygon hinzufügen
+  addPolygons(
+    data        = buffer,
+    group       = "Gebiet",
+    weight      = 2,
+    color       = "black",
+    fillColor   = "blue",
+    fillOpacity = 0.1
+  ) %>%
+   addMarkers(
+    data  = u5_stations,
+    group = "Stationen",
+    popup = ~paste("Name:", Name)  # Attribut-Spalte 'name' z.B.
+  ) %>%
+  # Layer-Control zum An-/Ausschalten
+  addLayersControl(
+    overlayGroups = c("Tripstarts Entering New U5", "Tripsends Leaving New U5 B", "Verlauf U7", "Verlauf U9", "Stationen"),
+    options = layersControlOptions(collapsed = FALSE)
+  )
+```
+
+
+## Welche Linien nutzen die SMQ Agenten
+```{r}
+#Liste der zu analysierenden ÖV-Linien
+u_bahnen <- c("U1", "U2", "U3", "U4", "U5", "U6", "U7", "U8", "U9")
+s_bahnen <- c("S41", "S42","S2", "S3", "S5", "S7","S9")
+regios <- c("RE1", "RE4", "RB21")
+tram <- c("M10")
+bus <- c("109", "M21", "X21", "187","245")
+
+
+filtered_legs_base <- legs_base_case %>%
+  mutate(line_short = sub("---.*$", "", transit_line)) %>%
+  filter(line_short %in% c(u_bahnen, s_bahnen, 
+                           regios, 
+                           bus)) %>%
+  filter(person %in% persons_smq$person)
+
+filtered_legs_policy <- legs_policy_case %>%
+  mutate(line_short = sub("---.*$", "", transit_line)) %>%
+  filter(line_short %in% c(u_bahnen, s_bahnen, 
+                           regios, 
+                           bus)) %>%
+  filter(person %in% persons_smq$person)
+
+
+base_counts <- filtered_legs_base %>%
+  count(line_short, name = "n_base")
+
+policy_counts <- filtered_legs_policy %>%
+  count(line_short, name = "n_policy")
+
+plot_df <- full_join(base_counts, policy_counts, by = "line_short") %>%
+  replace_na(list(n_base = 0, n_policy = 0))
+
+plot_df <- plot_df %>%
+  mutate(line_short = reorder(line_short, n_policy),
+         n_base = n_base * upscale_factor,
+         n_policy = n_policy * upscale_factor,
+         saldo = n_policy - n_base,
+         line_type = case_when(
+      line_short %in% u_bahnen ~ "U-Bahn",
+      line_short %in% s_bahnen ~ "S-Bahn",
+      line_short %in% regios ~ "Regionalbahn",
+      line_short %in% bus ~ "Bus",
+      TRUE ~ NA_character_
+    )
+    )
+```
+
+```{r}
+p_lines <- ggplot() +
+  # Hintergrund: Policy
+  geom_col(
+    data = plot_df,
+    aes(x = line_short, y = n_policy),
+    fill = "#0C7BDC",
+    alpha = 0.75,
+    width = 0.8
+  ) +
+  # Vordergrund: Base
+  geom_col(
+    data = plot_df,
+    aes(x = line_short, y = n_base),
+    fill = "#FFC20A",
+    alpha = 0.95,
+    width = 0.3
+  ) +
+  labs(
+    x = "Linie",
+    y = "Anzahl Legs",
+    title = "Vergleich der Legs nach Linie (SMQ Agenten)",
+    subtitle = "Blau = Planfall (Hintergrund), Gelb = Bezugsfall (Vordergrund)"
+  ) +
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1)
+  )
+
+p_lines
+ggsave("bilder/2026_Legs_pt_smq_trips.png", plot = p_lines, dpi = 300)
+```
+### Offener Test mit allen Linien
+```{r}
+grouped_lines_smq_base <- legs_base_case %>%
+  filter(person %in% persons_smq$person) %>%
+  #group_by(transit_line) %>%
+  #summarise(anzahl = n()) %>%
+  count(transit_line, name = "n_base")
+
+grouped_lines_smq_policy <- legs_policy_case %>%
+  filter(person %in% persons_smq$person) %>%
+  #group_by(transit_line) %>%
+  #summarise(anzahl = n()) %>%
+  count(transit_line, name = "n_policy")
+```
+
+```{r}
+plot_transfers <- full_join(grouped_lines_smq_base, grouped_lines_smq_policy, by = "transit_line") %>%
+  replace_na(list(n_base = 0, n_policy = 0)) %>%
+mutate(line_short = sub("---.*$", "", transit_line))
+
+plot_transfers <- plot_transfers %>%
+  mutate(line_short = reorder(line_short, n_policy),
+         n_base = n_base * upscale_factor,
+         n_policy = n_policy * upscale_factor,
+         saldo = n_policy - n_base
+    ) %>%
+  group_by(line_short) %>%
+  summarise(n_base = sum(n_base),
+            n_policy = sum(n_policy),
+            saldo = sum(saldo)) %>%
+  mutate(
+    line_type = case_when(
+      str_detect(line_short, "^U")  ~ "U-Bahn",
+      str_detect(line_short, "^S")  ~ "S-Bahn",
+      str_detect(line_short, "^(RE|RB)") ~ "Regionalbahn",
+      str_detect(line_short, "^M4") ~ "Tram",
+      str_detect(line_short, "^(M|X|[0-9])") ~ "Bus",
+      
+      TRUE ~ "Sonstiges"
+    ))
+  
+plot_transfers <- plot_transfers %>%
+  mutate(line_short = reorder(line_short, saldo)) %>%
+  slice_max(saldo, prop = 0.1)
+
+p_lines <- ggplot(
+  data = plot_transfers,
+    aes(x = line_short, y = saldo, fill = line_type)
+  ) +
+  geom_col(
+    width = 0.8) +
+  geom_text(
+    aes(label = number(saldo, big.mark = ".", decimal.mark = ","),
+        y = 15000),
+    hjust = 1,
+    size = 3.5
+  )+
+  scale_fill_manual(
+    values = c(
+      "U-Bahn" = "#6CB2F0",
+      "S-Bahn" = "#009E73",
+      "Regionalbahn" = "#CC79A7",
+      "Bus" = "#FFC20A",
+      "Tram" = "#FF0000"
+    )) +
+  #scale_y_break(c(10000, 75000)) +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  coord_flip(clip = "off") +
+  labs(
+    x = "Linie",
+    y = "Saldo Legs",
+    fill = "Verkehrssystem"
+  ) +
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1)
+  ) 
+
+p_lines
+#ggsave("bilder/2026_Legs_pt_saldo_kombination_U5.png", plot = p_lines, dpi = 300)
+```
+
+
+
+# Strecken
+```{r}
+#Basierend auf Legs
+strecken_legs_base <- legs_base_case %>%
+  group_by(mode) %>%
+  summarise(strecke_base = sum(distance)/1000*upscale_factor)
+
+strecken_legs_policy <- legs_policy_case %>%
+  group_by(mode) %>%
+  summarise(strecke_policy = sum(distance)/1000*upscale_factor)
+
+strecken_legs_total <- strecken_legs_base %>%
+  full_join(strecken_legs_policy, by = "mode") %>%
+  rename(Mode = mode) %>%
+  mutate(
+    saldo = strecke_policy - strecke_base
+  )
+```
+
+```{r}
+#Basierend auf Trips
+strecken_trips_base <- trips_base %>%
+  group_by(main_mode) %>%
+  summarise(strecke_base = sum(traveled_distance)/1000*upscale_factor)
+
+strecken_trips_policy <- trips_policy %>%
+  group_by(main_mode) %>%
+  summarise(strecke_policy = sum(traveled_distance)/1000*upscale_factor)
+
+strecken_trips_total <- strecken_trips_base %>%
+  full_join(strecken_trips_policy, by = "main_mode") %>%
+  rename(Mode = main_mode)%>%
+  mutate(
+    saldo = strecke_policy - strecke_base
+  )
+```
+
+
+# Transfers
+```{r}
+calc_transfers <- function(group){
+  legs_base <- legs_base_case %>%
+    filter(trip_id %in% group)
+  
+  legs_policy <- legs_policy_case %>%
+    filter(trip_id %in% group)
+  
+  legs_base_pt <- legs_base %>%
+    filter(!is.na(transit_line))
+  
+  legs_policy_pt <- legs_policy %>%
+    filter(!is.na(transit_line))
+  
+  legs_base_pt <- legs_base_pt %>%
+  group_by(trip_id) %>%
+  summarise(transfers = n() - 1)
+  
+  legs_policy_pt <- legs_policy_pt %>%
+  group_by(trip_id) %>%
+  summarise(transfers = n() - 1)
+  
+  counts <- tibble(
+  case   = c("base", "policy"),
+  n_transfers = c(sum(legs_base_pt$transfers), sum(legs_policy_pt$transfers)),
+  mean_transfers = c(mean(legs_base_pt$transfers),mean(legs_policy_pt$transfers))
+  )
+  
+  return(counts)
+}
+
+calc_transfers(trips_all)
+calc_transfers(trips_remaining)
+calc_transfers(trips_former_car)
+calc_transfers(trips_former_non_car)
+calc_transfers(trips_other_persons)
+
+trips_remaining_u5 <- trips_remaining_pt %>%
+  filter(trip_id %in% trips_new_U5$trip_id)
+
+trips_remaining_u5 <- unique(trips_remaining_u5$trip_id)
+
+calc_transfers(trips_remaining_u5)
+
+trips_newu5_unique <- unique(trips_new_U5$trip_id)
+calc_transfers(trips_newu5_unique)
+```
+## Tranfers je Linie
+```{r}
+calc_transfers_by_line <- function(group) {
+  
+  count_transfers_per_line <- function(df) {
+    df %>%
+      filter(trip_id %in% group, !is.na(transit_line)) %>%
+      
+      # Falls nötig, Reihenfolge der Legs innerhalb eines Trips ergänzen:
+      # arrange(trip_id, leg_sequence)
+      
+      group_by(trip_id) %>%
+      mutate(
+        prev_line = lag(transit_line),
+        next_line = lead(transit_line),
+        transfer_to   = !is.na(prev_line),
+        transfer_from = !is.na(next_line)
+      ) %>%
+      ungroup()
+  }
+  
+  # Base
+  base_legs <- count_transfers_per_line(legs_base_case)
+  
+  base_to <- base_legs %>%
+    group_by(transit_line) %>%
+    summarise(base_transfers_to = sum(transfer_to), .groups = "drop")
+  
+  base_from <- base_legs %>%
+    group_by(transit_line) %>%
+    summarise(base_transfers_from = sum(transfer_from), .groups = "drop")
+  
+  base_counts <- full_join(base_to, base_from, by = "transit_line")
+  
+  # Policy
+  policy_legs <- count_transfers_per_line(legs_policy_case)
+  
+  policy_to <- policy_legs %>%
+    group_by(transit_line) %>%
+    summarise(policy_transfers_to = sum(transfer_to), .groups = "drop")
+  
+  policy_from <- policy_legs %>%
+    group_by(transit_line) %>%
+    summarise(policy_transfers_from = sum(transfer_from), .groups = "drop")
+  
+  policy_counts <- full_join(policy_to, policy_from, by = "transit_line")
+  
+  # Zusammenführen + Unterschiede berechnen
+  result <- full_join(base_counts, policy_counts, by = "transit_line") %>%
+    mutate(
+      base_transfers_to      = replace_na(base_transfers_to, 0),
+      base_transfers_from    = replace_na(base_transfers_from, 0),
+      policy_transfers_to    = replace_na(policy_transfers_to, 0),
+      policy_transfers_from  = replace_na(policy_transfers_from, 0),
+      
+      diff_abs_to   = policy_transfers_to - base_transfers_to,
+      diff_pct_to   = if_else(
+        base_transfers_to == 0,
+        NA_real_,
+        100 * diff_abs_to / base_transfers_to
+      ),
+      
+      diff_abs_from = policy_transfers_from - base_transfers_from,
+      diff_pct_from = if_else(
+        base_transfers_from == 0,
+        NA_real_,
+        100 * diff_abs_from / base_transfers_from
+      )
+    ) %>%
+    arrange(transit_line)
+  
+  return(result)
+}
+
+transfers_linie <- calc_transfers_by_line(legs_policy_case$trip_id)
+```
+
+##Transfers 
+```{r}
+legs_base_u5 <- legs_base_case %>%
+    filter(trip_id %in% legs_u5_base$trip_id)
+  
+legs_policy_u5 <- legs_policy_case %>%
+    filter(trip_id %in% legs_u5_policy$trip_id)
+  
+legs_base_u5 <- legs_base_u5 %>%
+    filter(!is.na(transit_line))
+  
+legs_policy_u5 <- legs_policy_u5 %>%
+    filter(!is.na(transit_line))
+
+
+transfers_u5_base <- legs_base_u5 %>%
+  group_by(trip_id) %>%
+  summarise(transfers = n() - 1)
+  
+transfers_u5_policy <- legs_policy_u5 %>%
+  group_by(trip_id) %>%
+  summarise(transfers = n() - 1)
+
+#Wie sieht es mit den Umstiegen aus bei den Agenten, die in der U5 "verbleiben?"
+legs_policy_u5_remaining <- legs_policy_u5 %>%
+  filter(person %in% legs_base_u5$person)
+
+transfers_u5_policy_remaining <- legs_policy_u5_remaining %>%
+  group_by(trip_id) %>%
+  summarise(transfers = n() - 1)
+
+legs_policy_u5_new <- legs_policy_u5 %>%
+  filter(!person %in% legs_base_u5$person)
+
+transfers_u5_policy_new <- legs_policy_u5_new %>%
+  group_by(trip_id) %>%
+  summarise(transfers = n() - 1)
+
+mean(transfers_u5_base$transfers)
+mean(transfers_u5_policy$transfers)
+mean(transfers_u5_policy_remaining$transfers)
+mean(transfers_u5_policy_new$transfers)
+
+sum(transfers_u5_base$transfers) - sum(transfers_u5_policy_remaining$transfers)
+
+sum(transfers_u5_base$transfers) * upscale_factor
+sum(transfers_u5_policy$transfers) * upscale_factor
+sum(transfers_u5_policy_remaining$transfers) * upscale_factor
+sum(transfers_u5_policy_new$transfers) *  upscale_factor
+```
+
+
+```{r}
+#Pt-Transit Legs ->
+
+pt_transfers_base <- legs_base_case %>%
+  filter(!is.na(transit_line)) %>%
+  group_by(trip_id) %>%
+  summarise(transfers = n() - 1)
+
+sum(pt_transfers_base$transfers)
+
+pt_transfers_policy <- legs_policy_case %>%
+  filter(!is.na(transit_line)) %>%
+  group_by(trip_id) %>%
+  summarise(transfers = n() - 1)
+
+sum(pt_transfers_policy$transfers)
+```
+
+
+# Agenten in der Pufferzone
+
+```{r}
+u_bahn_puffer = st_read("./spatial/U5plus_puffer.gpkg")
+network = read_network("/Users/lukamuhlnickel/Documents/Output Masterarbeit/Vergleich_seeds/4711/u5plus_new/berlin-v6.4.output_network.xml.gz") 
+```
+
+```{r}
+network_berlin_control <- read_network("/Users/lukamuhlnickel/Documents/Output Masterarbeit/control/1000it/base/berlin-v6.4.output_network.xml.gz")
+
+network_smq <- read_network("/Users/lukamuhlnickel/Documents/Output Masterarbeit/Vergleich_seeds/4711/base/berlin-v6.4.output_network.xml.gz")
+```
+
+```{r}
+links <- network_smq$links
+
+# Linestring-Geometrien aus from-/to-Koordinaten bauen
+geoms <- pmap(
+  list(links$x.from, links$y.from, links$x.to, links$y.to),
+  ~ st_linestring(matrix(c(..1, ..2, ..3, ..4),
+                         ncol = 2, byrow = TRUE))
+)
+
+links_sf <- st_sf(
+  links,
+  geometry = st_sfc(geoms, crs = 25832)
+)
+
+st_write(links_sf, "./spatial/network_berlin_smq.gpkg")
+```
+
+
+
+```{r}
+links <- network$links
+
+# Linestring-Geometrien aus from-/to-Koordinaten bauen
+geoms <- pmap(
+  list(links$x.from, links$y.from, links$x.to, links$y.to),
+  ~ st_linestring(matrix(c(..1, ..2, ..3, ..4),
+                         ncol = 2, byrow = TRUE))
+)
+
+links_sf <- st_sf(
+  links,
+  geometry = st_sfc(geoms, crs = 25832)
+)
+
+
+# filtern
+links_im_puffer <- st_filter(
+  links_sf,
+  u_bahn_puffer,
+  .predicate = st_intersects
+)
+
+write.csv(links_im_puffer$id, "./spatial/links_buffer_total.csv" , row.names = FALSE)
+
+leaflet() |>
+  addProviderTiles("OpenStreetMap") |>
+  addPolygons(data = st_transform(u_bahn_puffer, 4326),
+              fill = FALSE, color = "red", weight = 2) |>
+  addPolylines(data = st_transform(links_im_puffer, 4326),
+                   fill = TRUE, color = "blue",
+                   fillOpacity = 0.8) |>
+  addScaleBar(position = "bottomleft")
+
+```
+
+```{r}
+filter_persons <- read.csv("./spatial/persons_buffer.csv", header = FALSE)
+colnames(filter_persons) <- c("person")
+
+persons_buffer <- persons_joined %>%
+    semi_join(filter_persons, by = c("person"))
+```
+
+```{r}
+trips_buffer <- trips_joined %>%
+  semi_join(filter_persons, join_by(person.policy == person))
+
+mode_time_save <- trips_buffer %>%
+  group_by(main_mode.base) %>%
+  summarise(time_dif_mean = mean(time_diff))
+```
+
+```{r}
+modal_split <- trips_buffer %>% 
+  # nur die relevanten Spalten nehmen
+  select(main_mode.base, main_mode.policy) %>% 
+  
+  # in long format: eine Spalte für base/policy, eine für den Mode
+  pivot_longer(
+    cols = everything(),
+    names_to = "scenario",
+    values_to = "mode"
+  ) %>% 
+  
+  # Szenario-Namen vereinfachen
+  mutate(scenario = if_else(grepl("base", scenario), "base", "policy")) %>% 
+  
+  # Häufigkeiten je Szenario und Mode
+  count(scenario, mode, name = "n") %>% 
+  
+  # in jedem Szenario in Anteile (Modal Split) umrechnen
+  group_by(scenario) %>% 
+  mutate(share = n / sum(n)) %>% 
+  ungroup() %>% 
+  
+  # wieder in breite Form: eine Zeile pro Mode, Spalten für base/policy
+  select(mode, scenario, share) %>% 
+  pivot_wider(
+    names_from  = scenario,
+    values_from = share,
+    names_prefix = "share_"
+  ) %>%
+  
+  # falls ein Mode nur in base oder nur in policy vorkommt: fehlende Anteile = 0
+  replace_na(list(share_base = 0, share_policy = 0)) %>% 
+  
+  # Differenz (policy - base)
+  mutate(diff = share_policy - share_base) %>% 
+  
+  arrange(mode)
+```
+
+# Mode Share je LOR
+
+```{r}
+#Modal Share für Gruppen: Andere:
+modal_split_other <- calc_modal_split_policy(trips_other)
+```
+
+
+```{r}
+# Angenommen, die LOR-ID-Spalte heißt z.B. "LOR_ID" – ggf. anpassen!
+# 1) Trips -> Punkte, damit wir spatial join machen können
+trip_pts <- trips_joined %>%
+  st_as_sf(coords = c("start_x.policy", "start_y.policy"),
+           crs = 25832,
+           remove = FALSE,
+           na.fail = FALSE)
+
+# 2) LOR-ID an jeden Trip dranhängen
+#    (Geometrie bleibt die der Trips, aber die LOR-ID kommt als Attribut dazu)
+trip_pts <- st_join(trip_pts, lor_ber %>% dplyr::select(PLR_ID))  # Spaltenname anpassen
+
+# 3) Base/Policy in Long-Format bringen (wie bei deinem einfachen Modal-Split),
+#    jetzt aber mit zusätzlicher LOR-Gruppierung
+trips_long <- trip_pts %>%
+  st_drop_geometry() %>%                       # für die Aggregation reicht Attributtabelle
+  select(PLR_ID, main_mode.base, main_mode.policy) %>%
+  pivot_longer(
+    cols = c(main_mode.base, main_mode.policy),
+    names_to = "scenario",
+    values_to = "mode"
+  ) %>%
+  mutate(
+    scenario = if_else(grepl("base", scenario), "base", "policy")
+  ) %>%
+  filter(!is.na(PLR_ID),
+         !is.na(mode))
+
+# 4) Häufigkeiten und Anteile (Modal Split) pro LOR *und* Szenario
+shares <- trips_long %>%
+  count(PLR_ID, scenario, mode, name = "n") %>%
+  group_by(PLR_ID, scenario) %>%
+  mutate(share = n / sum(n)) %>%
+  ungroup()
+
+# 5) Breit machen: eine Zeile = ein LOR,
+#    Spalten: share_base_<mode>, share_policy_<mode>
+shares_wide <- shares %>%
+  select(PLR_ID, scenario, mode, share) %>%
+  mutate(mode = as.character(mode)) %>%
+  pivot_wider(
+    names_from  = c(scenario, mode),
+    values_from = share,
+    names_glue  = "share_{scenario}_{mode}",
+    values_fill = 0
+  )
+
+# 6) Pro Mode die Differenzspalte diff_<mode> = share_policy_<mode> - share_base_<mode>
+modes <- shares %>% distinct(mode) %>% pull(mode)
+
+for (m in modes) {
+  base_col   <- paste0("share_base_", m)
+  policy_col <- paste0("share_policy_", m)
+  diff_col   <- paste0("diff_", m)
+
+  if (all(c(base_col, policy_col) %in% names(shares_wide))) {
+    shares_wide[[diff_col]] <- shares_wide[[policy_col]] - shares_wide[[base_col]]
+  }
+}
+
+# 7) Das wieder an deine LOR-Shapes hängen,
+#    sodass du eine sf mit Geometrie + Modal-Split-Spalten hast
+lor_modal <- lor_ber %>%
+  left_join(shares_wide, by = "PLR_ID")   # Spaltenname anpassen
+
+st_write(
+  lor_modal,
+  "spatial/modal_split_LOR.gpkg",
+  layer = "lor_modal",
+  delete_layer = TRUE   # überschreibt die Ebene, falls sie schon existiert
+)
+```
+
+# Analyse der Legs
+
+```{r}
+strecken_base <- legs_base_case %>%
+  filter(grepl("^berlin.+", trip_id) | grepl("^dng.+", trip_id) | grepl("^smq.+", trip_id) | grepl("^bb.+", trip_id)) %>% # filter out freight drivers
+  group_by(mode) %>%
+  summarise(strecke = (sum(distance)/1000)*upscale_factor)
+
+strecken_policy <- legs_policy_case %>%
+  filter(grepl("^berlin.+", trip_id) | grepl("^dng.+", trip_id) | grepl("^smq.+", trip_id) | grepl("^bb.+", trip_id)) %>% # filter out freight drivers
+  group_by(mode) %>%
+  summarise(strecke = (sum(distance)/1000)*upscale_factor)
+```
+
+
+```{r}
+pt_legs <- legs_base_case %>%
+  filter(!is.na(transit_line))
+
+pt_legs_policy <- legs_policy_case %>%
+  filter(!is.na(transit_line))
+```
+
+## Personen, die den ÖV nutzen
+```{r}
+persons_ov_base <- persons_base_case %>%
+  filter(person %in% pt_legs$person)
+
+persons_ov_policy <- persons_policy_case %>%
+  filter(person %in% pt_legs_policy$person)
+```
+
+
+```{r}
+u5_legs_base <- legs_base_case %>% filter(str_starts(transit_line,"U5---25941"))
+#nrow(u5_legs_base)
+
+u5_legs_policy <- legs_policy_case %>% filter(str_starts(transit_line,"U5---25941"))
+#nrow(u5_legs_policy)
+
+legs_u5_stat <- data.frame(
+  case = c("base", "policy"),
+  n = c(nrow(u5_legs_base),nrow(u5_legs_policy)),
+  trips = c(length(unique(u5_legs_base$trip_id)), length(unique(u5_legs_policy$trip_id))),
+  agenten = c(length(unique(u5_legs_base$person)), length(unique(u5_legs_policy$person))) 
+)
+
+```
+
+
+```{r}
+trips_u5 <- trips_joined %>%
+  semi_join(u5_legs_policy, by = "trip_id")
+
+mean(trips_u5$time_diff)
+hist(as.numeric(trips_u5$time_diff), units = "mins")
+
+data1 <- as.numeric(trips_u5$time_diff)/60
+
+scale_x <- seq(from = -40, to = 25, by = 5)
+
+# Combine datasets into a data frame for ggplot2
+df <- data.frame(
+  value = c(data1),
+  group = factor(rep(c("U5---25941")))
+)
+
+# Compute medians for each dataset
+medians <- df %>%
+  group_by(group) %>%
+  summarise(median_value = median(value, na.rm = TRUE))
+
+# Prepare new labels with the medians included
+new_labels <- paste(medians$group, "(Median =", round(medians$median_value, 2)," min)")
+
+
+# Create histogram with overlaid density lines
+ggplot(df, aes(x = value, fill = group, color = group)) +
+  geom_histogram(aes(y = ..density..), bins = 30, alpha = 0.02, position = "identity") +
+  geom_density(size = 1.3, alpha = 0) +
+  labs(title = "",
+       x = "Value",
+       y = "Frequency") +
+  scale_x_continuous(breaks= scale_x, limits = c(-40,25))+
+  theme_minimal() +
+  scale_fill_manual(values = c("#26B562"), labels = new_labels) +
+  scale_color_manual(values = c("#26B562"), labels = new_labels)
+
+ggsave(
+  "histogram_combined.png",
+  plot = last_plot(),
+  device = "png",
+  scale = 1,
+  dpi = 300,
+)
+```
+
+
+```{r}
+station_list = read_csv2("spatial/station_list_u5_total.csv")
+
+legs_u5 = legs_policy_case %>% filter(str_starts(transit_line,"U5---25941"))
+
+trips_u5 <- trips_joined %>%
+  semi_join(legs_u5, by = "trip_id")
+```
+
+```{r}
+station_lookup <- station_list %>%
+  select(station_full, station, station_r, number_sn, number_ns) %>%
+  pivot_longer(
+    cols      = c(station, station_r),
+    names_to  = "dir_col",
+    values_to = "stop_id"
+  ) %>%
+  filter(!is.na(stop_id))
+
+
+legs_u5 <- legs_policy_case %>%
+  filter(transit_line == "U5---25941") %>%
+  mutate(
+    direction = case_when(
+      grepl("_20$", transit_route) ~ "sn",
+      grepl("_21$", transit_route) ~ "ns",
+      TRUE                         ~ NA_character_
+    )
+  )
+
+legs_u5_stations <- legs_u5 %>%
+  # Einstieg (access_stop_id)
+  left_join(
+    station_lookup %>%
+      select(
+        stop_id,
+        station_full_board = station_full,
+        board_sn  = number_sn,
+        board_ns  = number_ns
+      ),
+    by = c("access_stop_id" = "stop_id")
+  ) %>%
+  # Ausstieg (egress_stop_id)
+  left_join(
+    station_lookup %>%
+      select(
+        stop_id,
+        station_full_alight = station_full,
+        alight_sn = number_sn,
+        alight_ns = number_ns
+      ),
+    by = c("egress_stop_id" = "stop_id")
+  ) %>%
+  # je nach Richtung den richtigen Index wählen
+  mutate(
+    board_idx  = if_else(direction == "sn", board_sn,  board_ns),
+    alight_idx = if_else(direction == "sn", alight_sn, alight_ns),
+    # Anzahl der zurückgelegten Stationen (Segmentanzahl)
+    stations_travelled = abs(alight_idx - board_idx)
+  )
+
+stations_by_board <- legs_u5_stations %>%
+  group_by(station_full_board) %>%
+  summarise(
+    mean_stations = mean(stations_travelled, na.rm = TRUE),
+    n_legs        = n(),
+    .groups = "drop"
+  )
+```
+
+```{r}
+#Nochmal neu:
+
+# Beide Varianten (station, station_r) auf eine gemeinsame ID spannen
+station_lookup <- station_list %>%
+  select(station_full, station, station_r, number_sn, number_ns) %>%
+  pivot_longer(
+    cols      = c(station, station_r),
+    names_to  = "which",
+    values_to = "stop_id"
+  ) %>%
+  filter(!is.na(stop_id))
+
+# Reihenfolge der Stationen für die Achse (einmalig, ohne Duplikate)
+station_order <- station_lookup %>%
+  distinct(station_full, number_ns)
+
+# access_stop_id = Einstieg, egress_stop_id = Ausstieg
+leg_events <- legs_u5 %>%
+  select(access_stop_id, egress_stop_id) %>%
+  rename(
+    board  = access_stop_id,
+    alight = egress_stop_id
+  ) %>%
+  pivot_longer(
+    cols      = c(board, alight),
+    names_to  = "event",       # "board" oder "alight"
+    values_to = "stop_id"
+  ) %>%
+  filter(!is.na(stop_id)) %>%
+  # Stationen dazujoinen
+  left_join(station_lookup, by = "stop_id")
+
+station_counts <- leg_events %>%
+  group_by(station_full, event) %>%
+  summarise(n = n(), .groups = "drop") %>%
+  left_join(station_order, by = "station_full") %>%
+  mutate(
+    n = as.numeric(n),
+    station_full = fct_reorder(station_full, number_ns)
+  )
+
+# Gesamt-Nutzung = Ein + Aus je Station
+station_total <- station_counts %>%
+  group_by(station_full, number_ns) %>%
+  summarise(n = sum(n), .groups = "drop") %>%
+  mutate(
+    n = as.numeric(n),
+    station_full = fct_reorder(station_full, number_ns)
+  )
+
+# Upscaling
+station_total <- station_total %>%
+  mutate(n = n * upscale_factor)
+```
+
+```{r}
+# Das Gleiche für die alte U-5
+station_lookup_base <- station_list %>%
+  select(station_full, station, station_r, number_sn, number_ns) %>%
+  pivot_longer(
+    cols      = c(station, station_r),
+    names_to  = "which",
+    values_to = "stop_id"
+  ) %>%
+  filter(!is.na(stop_id))
+
+# Reihenfolge der Stationen für die Achse (einmalig, ohne Duplikate)
+station_order <- station_lookup %>%
+  distinct(station_full, number_ns)
+
+legs_u5_base <- legs_base_case %>%
+  filter(transit_line == "U5---25941")
+
+# access_stop_id = Einstieg, egress_stop_id = Ausstieg
+leg_events_base <- legs_u5_base %>%
+  select(access_stop_id, egress_stop_id) %>%
+  rename(
+    board  = access_stop_id,
+    alight = egress_stop_id
+  ) %>%
+  pivot_longer(
+    cols      = c(board, alight),
+    names_to  = "event",       # "board" oder "alight"
+    values_to = "stop_id"
+  ) %>%
+  filter(!is.na(stop_id)) %>%
+  # Stationen dazujoinen
+  left_join(station_lookup_base, by = "stop_id")
+
+station_counts_base <- leg_events_base %>%
+  group_by(station_full, event) %>%
+  summarise(n = n(), .groups = "drop") %>%
+  left_join(station_order, by = "station_full") %>%
+  mutate(
+    n = as.numeric(n),
+    station_full = fct_reorder(station_full, number_ns)
+  )
+
+# Gesamt-Nutzung = Ein + Aus je Station
+station_total_base <- station_counts_base %>%
+  group_by(station_full, number_ns) %>%
+  summarise(n = sum(n), .groups = "drop") %>%
+  mutate(
+    n = as.numeric(n),
+    station_full = fct_reorder(station_full, number_ns)
+  )
+
+# Upscaling
+station_total_base <- station_total_base %>%
+  mutate(n = n * upscale_factor)
+```
+# Stationsnutzung der U5
+
+```{r}
+p_total <- ggplot(station_total,
+                  aes(x = station_full, y = n)) +
+  geom_col() +
+  labs(
+    x = "Station",
+    y = "Anzahl Ein- und Ausstiege",
+    title = "Ein- und Ausstiege (U5---25941)"
+  ) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+p_board <- station_counts %>%
+  filter(event == "board") %>%
+  ggplot(aes(x = station_full, y = n)) +
+  geom_col() +
+  labs(
+    x = "Station",
+    y = "Anzahl Einstiege",
+    title = "Einstiege pro Station (U5---25941)"
+  ) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+p_alight <- station_counts %>%
+  filter(event == "alight") %>%
+  ggplot(aes(x = station_full, y = n)) +
+  geom_col() +
+  labs(
+    x = "Station",
+    y = "Anzahl Ausstiege",
+    title = "Ausstiege pro Station (U5---25941)"
+  ) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+```
+
+```{r}
+p_total
+p_board
+p_alight
+```
+```{r}
+p_total <- ggplot() +
+    # 2) Neue U5: Vordergrund-Balken
+  geom_col(
+    data = station_total,
+    aes(x = station_full, y = n),
+    fill  = "#0C7BDC",
+    alpha = 1,
+    width = 0.8)+
+  
+  # 1) Alte U5: Hintergrund-Balken, transparent
+  geom_col(
+    data = station_total_base,
+    aes(x = station_full, y = n),
+    fill  = "#FFC20A",
+    alpha = 0.9,
+    width = 0.25
+  ) +
+  labs(
+    x = "Station",
+    y = "Anzahl Ein- und Ausstiege",
+    title = "Ein- und Ausstiege (U5---25941)",
+    subtitle = "Blau = Planfall U5, Gelb = Bezugsfall U5"
+  ) +
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1)
+  )
+
+p_total
+ggsave("bilder/2026_U5_Stationsnutzung.png", plot = p_total, dpi = 300)
+```
+
+
+```{r}
+# Lookup: beide Richtungen (station / station_r) auf station_full mappen
+station_lookup <- station_list %>%
+  select(station_full, station, station_r, number_sn, number_ns) %>%
+  pivot_longer(
+    cols      = c(station, station_r),
+    names_to  = "which",
+    values_to = "stop_id"
+  ) %>%
+  filter(!is.na(stop_id))
+
+# Reihenfolge der Stationen (x-Position auf der Achse)
+station_order <- station_list %>%
+  select(station_full, number_ns) %>%
+  distinct() %>%
+  arrange(number_ns) %>%
+  mutate(x = number_ns)
+
+
+# Start/Ende an Stations-Infos mappen
+edges_raw <- legs_u5 %>%
+  select(access_stop_id, egress_stop_id) %>%
+  # Einstieg: access_stop_id
+  left_join(
+    station_lookup %>%
+      select(
+        stop_id,
+        from_station = station_full,
+        from_x       = number_ns
+      ),
+    by = c("access_stop_id" = "stop_id")
+  ) %>%
+  # Ausstieg: egress_stop_id
+  left_join(
+    station_lookup %>%
+      select(
+        stop_id,
+        to_station = station_full,
+        to_x       = number_ns
+      ),
+    by = c("egress_stop_id" = "stop_id")
+  ) %>%
+  filter(!is.na(from_x), !is.na(to_x))
+
+# Für das Arc-Diagramm fassen wir identische OD-Paare zusammen
+edges <- edges_raw %>%
+  group_by(from_station, to_station, from_x, to_x) %>%
+  summarise(n = n(), .groups = "drop") %>%
+  # für die Darstellung: immer von links nach rechts,
+  # Richtung ist im Plot egal, es geht um die Verbindung
+  mutate(
+    x    = pmin(from_x, to_x),
+    xend = pmax(from_x, to_x)
+  )
+
+# Upscaling
+edges <- edges %>%
+  mutate(n = n * upscale_factor)
+```
+```{r}
+edges_top <- edges %>%
+  slice_max(n, prop = 0.5) %>%   # Top 50 % der Verbindungen
+  arrange(n)
+
+p_arc <- ggplot() +
+  geom_hline(yintercept = 0) +
+  
+  # Stationen & Labels
+  geom_point(
+    data = station_order,
+    aes(x = x, y = 0),
+    size = 2
+  ) +
+  geom_text(
+    data = station_order,
+    aes(x = x, y = 0, label = station_full),
+    nudge_y = -0.1,
+    angle   = 90,
+    vjust   = 0.5,
+    hjust   = 1,
+    size    = 3
+  ) +
+  
+  # Arcs: Dicke UND Farbe nach n
+  geom_curve(
+    data = edges_top,
+    aes(
+      x    = x,
+      xend = xend,
+      y    = 0,
+      yend = 0,
+      size   = n,
+      colour = n
+    ),
+    curvature = -0.4,
+    ncp       = 50,
+    alpha     = 0.2
+  ) +
+  
+  # Skalen
+  scale_size_continuous(
+    name  = "Anzahl Fahrten",
+    range = c(0.2, 2)   # Dicke der Linien anpassen
+  ) +
+  scale_colour_viridis_c(
+    name   = "Anzahl Fahrten",
+    option = "rocket",
+    direction = -1# oder "magma", "cividis", ...
+  ) +
+  
+  coord_cartesian(ylim = c(-1, 1), clip = "off") +
+  theme_void() +
+  theme(
+    plot.margin = margin(t = 20, r = 40, b = 60, l = 40)
+  ) +
+  labs(
+    title    = "Verbindungen zwischen U5-Stationen (obere 50%)",
+    subtitle = "Aggregierte Fahrten nach Start- und Endstation"
+  )
+
+p_arc
+#ggsave("bilder/2026_Arc_diagramm_all.png", plot = p_arc, dpi = 300)
+```
+
+```{r}
+new_range <- 1:6
+
+edges_new <- edges %>%
+  filter(from_x %in% new_range | to_x %in% new_range)
+
+edges_top <- edges_new %>%
+  slice_max(n, prop = 0.5) %>%
+  arrange(n)
+
+station_order_new <- station_order %>%
+  mutate(
+    is_new = if_else(number_ns %in% new_range, "neu", "alt")
+  )
+
+p_arc_new <- ggplot() +
+  geom_hline(yintercept = 0) +
+
+  # Stationen: neue hervorheben
+  geom_point(
+    data = station_order_new,
+    aes(x = x, y = 0, shape = is_new),
+    size = 2
+  ) +
+  geom_text(
+    data = station_order_new,
+    aes(x = x, y = 0, label = station_full),
+    nudge_y = -0.1,
+    angle   = 90,
+    vjust   = 0.5,
+    hjust   = 1,
+    size    = 3
+  ) +
+
+  # NUR Kanten, bei denen Start oder Ende in 27–32 liegt
+  geom_curve(
+    data = edges_top,
+    aes(
+      x     = x,
+      xend  = xend,
+      y     = 0,
+      yend  = 0,
+      size  = n,
+      colour = n
+    ),
+    curvature = -0.4,
+    ncp       = 50,
+    alpha     = 0.3
+  ) +
+
+  scale_size_continuous(
+    name  = "Anzahl Fahrten",
+    range = c(0.2, 2)
+  ) +
+  scale_colour_viridis_c(
+    name   = "Anzahl Fahrten",
+    option = "rocket",
+    direction = -1
+  ) +
+  scale_shape_manual(
+    name   = "Station",
+    values = c("alt" = 16, "neu" = 17)  # alt = Kreis, neu = Dreieck
+  ) +
+
+  coord_cartesian(ylim = c(-1, 1), clip = "off") +
+  theme_void() +
+  theme(
+    plot.margin = margin(t = 20, r = 40, b = 60, l = 40)
+  ) +
+  labs(
+    title    = "Fahrten der neuen Stationen (obere 50%)",
+    subtitle = "Aggregierte Fahrten nach Start- und Endstation"
+  ) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+
+p_arc_new
+
+#ggsave("bilder/2026_Arc_diagramm.png", plot = p_arc_new, dpi = 300)
+```
+edges_new
+```{r}
+sum(edges_new$n)
+```
+
+
+```{r}
+edges_top <- edges2 %>%
+  slice_max(n, n = 100)   # z.B. die 100 stärksten Verbindungen
+
+p_arc3 <- ggplot() +
+  geom_hline(yintercept = 0) +
+  geom_point(
+    data = station_order,
+    aes(x = x, y = 0),
+    size = 2
+  ) +
+  geom_curve(
+    data = edges_top,
+    aes(
+      x    = x,
+      xend = xend,
+      y    = 0,
+      yend = 0,
+      size = n,
+      alpha = n
+    ),
+    curvature = -0.3,
+    ncp       = 50
+  ) +
+  scale_size(range = c(0.1, 1.5)) +
+  scale_alpha_continuous(range = c(0.05, 0.9)) +
+  theme_void()
+
+p_arc3
+```
+
+
+# Räumliche Analyse
+```{r}
+new_range <- 1:6
+
+new_stations <- station_list %>%
+  filter(number_ns %in% new_range)
+
+legs_start_newU5 <- legs_u5 %>%
+  filter(access_stop_id %in% new_stations$station | access_stop_id %in% new_stations$station_r)
+
+legs_end_newU5 <- legs_u5 %>%
+  filter(egress_stop_id %in% new_stations$station | egress_stop_id %in% new_stations$station_r)
+
+trips_start_u5 <- trips_u5 %>%
+  filter(trip_id %in% legs_start_newU5$trip_id)
+
+trips_end_u5 <- trips_u5 %>%
+  filter(trip_id %in% legs_end_newU5$trip_id)
+
+trips_new_U5 <- trips_joined %>%
+  filter(trip_id %in% legs_start_newU5$trip_id | trip_id %in% legs_end_newU5$trip_id)
+
+nrow(trips_new_U5)
+length(unique(trips_new_U5$person.policy))
+
+trips_newU5 <- trips_policy %>%
+  filter(trip_id %in% legs_start_newU5$trip_id | trip_id %in% legs_end_newU5$trip_id)
+
+#write_delim(trips_newU5, "/Users/lukamuhlnickel/Documents/Output Masterarbeit/Vergleich_Seeds/4711/u5plus_new/berlin-v6.4.output_trips.csv", delim = ";", col_names = TRUE)
+```
+```{r}
+trips_sf_start <- trips_start_u5 %>%
+  filter(!is.na(start_x.policy), !is.na(start_y.policy)) %>%
+  st_as_sf(coords = c("start_x.policy", "start_y.policy"),
+           crs = 25832,
+           remove = FALSE)
+
+trips_sf_end <- trips_end_u5 %>%
+  filter(!is.na(end_x.policy), !is.na(end_y.policy)) %>%
+  st_as_sf(coords = c("end_x.policy", "end_y.policy"),
+           crs = 25832,
+           remove = FALSE)
+
+u7_linie <- st_read("./spatial/U7_verlauf.gpkg")
+u9_linie <- st_read("./spatial/U9_verlauf.gpkg")
+```
+
+```{r}
+# Für Leaflet in WGS84
+trips_start <- st_transform(trips_sf_start, 4326)
+trips_end <- st_transform(trips_sf_end, 4326)
+
+buffer <- st_transform(buffer_newU5, 4326)
+u5_line <- st_transform(u5_linie, 4326)
+
+u7 <- st_transform(u7_linie, 4326)
+u9 <- st_transform(u9_linie, 4326)
+
+u5_stations <- st_cast(u5_stations, "POINT")
+u5_stations <- st_transform(u5_stations, 4326)
+
+coords <- st_coordinates(trips_start)
+trips_start$lon <- coords[, 1]
+trips_start$lat <- coords[, 2]
+
+coords <- st_coordinates(trips_end)
+trips_end$lon <- coords[, 1]
+trips_end$lat <- coords[, 2]
+
+leaflet() %>%
+  # BasemapDE als WMS
+  addWMSTiles(
+    baseUrl = "https://sgx.geodatenzentrum.de/wms_basemapde",
+    layers  = "de_basemapde_web_raster_farbe",
+    options = WMSTileOptions(
+      format = "image/png",
+      transparent = FALSE,
+      version = "1.3.0"
+    ),
+    attribution = "© BKG, basemap.de"
+  ) %>%
+  # Heatmap darüber
+  addHeatmap(
+    data   = trips_start,
+    lng    = ~lon,
+    lat    = ~lat,
+    blur   = 30,
+    radius = 15,
+    max    = 0.05,
+    group  = "Tripstarts Entering New U5"
+  ) %>%
+  
+  # Heatmap 2: Gruppe B
+  addHeatmap(
+    data   = trips_end,
+    lng    = ~lon,
+    lat    = ~lat,
+    blur   = 30,
+    radius = 15,
+    max    = 0.05,
+    group  = "Tripsends Leaving New U5 B"
+  ) %>%
+    # Linie hinzufügen
+  addPolylines(
+    data   = u5_line,
+    group  = "Linie",
+    weight = 3,
+    color  = "red"
+  ) %>%
+      # Linie hinzufügen
+  addPolylines(
+    data   = u7,
+    group  = "Verlauf U7",
+    weight = 3,
+    color  = "#528dba"
+  ) %>%
+  
+  addPolylines(
+    data   = u9,
+    group  = "Verlauf U9",
+    weight = 3,
+    color  = "#f3791d"
+  ) %>%
+  
+  # Polygon hinzufügen
+  addPolygons(
+    data        = buffer,
+    group       = "Gebiet",
+    weight      = 2,
+    color       = "black",
+    fillColor   = "blue",
+    fillOpacity = 0.1
+  ) %>%
+   addMarkers(
+    data  = u5_stations,
+    group = "Stationen",
+    popup = ~paste("Name:", Name)  # Attribut-Spalte 'name' z.B.
+  ) %>%
+  # Layer-Control zum An-/Ausschalten
+  addLayersControl(
+    overlayGroups = c("Tripstarts Entering New U5", "Tripsends Leaving New U5 B", "Verlauf U7", "Verlauf U9", "Stationen"),
+    options = layersControlOptions(collapsed = FALSE)
+  )
+```
+
+## Car Trips
+```{r}
+trips_other_car <- trips_other %>%
+  filter(main_mode.policy == "car")
+
+travel_savings_other_staying <- trips_other %>%
+  filter(main_mode.base == main_mode.policy) %>%
+  group_by(main_mode.policy) %>%
+  summarise(
+    total_trav_time_base = sum(trav_time.base)/3600 *upscale_factor,
+    total_trav_time_policy = sum(trav_time.policy)/3600 *upscale_factor,
+    total_time_dif = sum(time_diff)/3600 *upscale_factor
+  )
+
+travel_savings_other <- trips_other %>%
+  group_by(main_mode.policy) %>%
+  summarise(
+    total_trav_time_base = sum(trav_time.base)/3600 *upscale_factor,
+    total_trav_time_policy = sum(trav_time.policy)/3600 *upscale_factor,
+    total_time_dif = sum(time_diff)/3600 *upscale_factor
+  )
+
+travel_savings_other_base <- trips_other %>%
+  group_by(main_mode.base) %>%
+  summarise(
+    total_trav_time_base = sum(trav_time.base, na.rm = TRUE)/3600 *upscale_factor,
+    total_trav_time_policy = sum(trav_time.policy, na.rm = TRUE)/3600 *upscale_factor,
+    total_time_dif = sum(time_diff, na.rm = TRUE)/3600 *upscale_factor
+  )
+
+trips_other_car <- trips_other_car %>%
+  filter(main_mode.base == main_mode.policy) %>%
+  slice_min(time_diff, prop = 0.01)
+
+trips_other_savings <- trips_other %>%
+  filter(time_diff < 0)
+```
+
+```{r}
+#Sankey Diagramm - Mode Switches by travel time
+
+#Sankey Diagramm - Mode Switches #crosstable with combinations of changes 
+change_modes <- table(trips_other$main_mode.base, trips_other$main_mode.policy) 
+
+#crosstable to dataframe 
+mode_change_df <- as.data.frame(change_modes) 
+
+custom_colors <- c("car" = "#e22614", "ride" = "#ed8013", "pt" = "#0b804a", "bike" = "#01588e", "walk" = "#0ca1db") 
+
+#Because "geom_text" didnt work, we used the lode format to plot our diagram 
+mode_change_lodes <- to_lodes_form(mode_change_df, axes = 1:2)
+
+change_modes
+
+dimnames(change_modes) <- list("Base Case" = rownames(change_modes),
+                               "Policy"    = colnames(change_modes))
+```
+
+```{r}
+ggplot(data = mode_change_lodes, aes(x = x, 
+                                     stratum = stratum, 
+                                     alluvium = alluvium, 
+                                     y = Freq)) + 
+  geom_alluvium(aes(fill = after_stat(stratum[x == 2]))) + geom_stratum(aes(fill = stratum))+ 
+  geom_text(stat = "stratum", aes(label = after_stat(stratum)), size = 5, color = "white")+ 
+  scale_fill_manual(values = custom_colors) + scale_x_discrete(expand = c(0.15, 0.15)) + 
+  theme_void() + 
+  theme(legend.position = "none")+ labs( title = "Mode changes Trips-other")
+```
+
+
+```{r}
+
+trips_sf_start_other <- trips_other_car %>%
+  filter(!is.na(start_x.policy), !is.na(start_y.policy)) %>%
+  st_as_sf(coords = c("start_x.policy", "start_y.policy"),
+           crs = 25832,
+           remove = FALSE)
+
+trips_sf_end_other <- trips_other_car %>%
+  filter(!is.na(end_x.policy), !is.na(end_y.policy)) %>%
+  st_as_sf(coords = c("end_x.policy", "end_y.policy"),
+           crs = 25832,
+           remove = FALSE)
+```
+
+```{r}
+# Für Leaflet in WGS84
+trips_start <- st_transform(trips_sf_start_other, 4326)
+trips_end <- st_transform(trips_sf_end_other, 4326)
+
+coords <- st_coordinates(trips_start)
+trips_start$lon <- coords[, 1]
+trips_start$lat <- coords[, 2]
+
+coords <- st_coordinates(trips_end)
+trips_end$lon <- coords[, 1]
+trips_end$lat <- coords[, 2]
+
+leaflet() %>%
+  # BasemapDE als WMS
+  addWMSTiles(
+    baseUrl = "https://sgx.geodatenzentrum.de/wms_basemapde",
+    layers  = "de_basemapde_web_raster_farbe",
+    options = WMSTileOptions(
+      format = "image/png",
+      transparent = FALSE,
+      version = "1.3.0"
+    ),
+    attribution = "© BKG, basemap.de"
+  ) %>%
+  # Heatmap darüber
+  addHeatmap(
+    data   = trips_start,
+    lng    = ~lon,
+    lat    = ~lat,
+    blur   = 30,
+    radius = 15,
+    max    = 0.05,
+    group  = "Car Tripstarts"
+  ) %>%
+  
+  # Heatmap 2: Gruppe B
+  addHeatmap(
+    data   = trips_end,
+    lng    = ~lon,
+    lat    = ~lat,
+    blur   = 30,
+    radius = 15,
+    max    = 0.05,
+    group  = "Car Tripends"
+  ) %>%
+    # Linie hinzufügen
+  addPolylines(
+    data   = u5_line,
+    group  = "Linie",
+    weight = 3,
+    color  = "red"
+  ) %>%
+  
+  # Polygon hinzufügen
+  addPolygons(
+    data        = buffer,
+    group       = "Gebiet",
+    weight      = 2,
+    color       = "black",
+    fillColor   = "blue",
+    fillOpacity = 0.1
+  ) %>%
+  # Layer-Control zum An-/Ausschalten
+  addLayersControl(
+    overlayGroups = c("Car Tripstarts", "Car Tripends"),
+    options = layersControlOptions(collapsed = FALSE)
+  )
+```
+
+# Analyse der Buffer Trips
+
+```{r}
+trips_sf_start <- trips_buffer_newU5 %>%
+  filter(!is.na(start_x.policy), !is.na(start_y.policy)) %>%
+  st_as_sf(coords = c("start_x.policy", "start_y.policy"),
+           crs = 25832,
+           remove = FALSE)
+
+trips_sf_end <- trips_buffer_newU5 %>%
+  filter(!is.na(end_x.policy), !is.na(end_y.policy)) %>%
+  st_as_sf(coords = c("end_x.policy", "end_y.policy"),
+           crs = 25832,
+           remove = FALSE)
+
+u7_linie <- st_read("./spatial/U7_verlauf.gpkg")
+u9_linie <- st_read("./spatial/U9_verlauf.gpkg")
+```
+
+
+```{r}
+
+# Für Leaflet in WGS84
+trips_start <- st_transform(trips_sf_start, 4326)
+trips_end <- st_transform(trips_sf_end, 4326)
+
+buffer <- st_transform(buffer_newU5, 4326)
+u5_line <- st_transform(u5_linie, 4326)
+
+u7 <- st_transform(u7_linie, 4326)
+u9 <- st_transform(u9_linie, 4326)
+
+u5_stations <- st_cast(u5_stations, "POINT")
+u5_stations <- st_transform(u5_stations, 4326)
+
+coords <- st_coordinates(trips_start)
+trips_start$lon <- coords[, 1]
+trips_start$lat <- coords[, 2]
+
+coords <- st_coordinates(trips_end)
+trips_end$lon <- coords[, 1]
+trips_end$lat <- coords[, 2]
+
+leaflet() %>%
+  # BasemapDE als WMS
+  addWMSTiles(
+    baseUrl = "https://sgx.geodatenzentrum.de/wms_basemapde",
+    layers  = "de_basemapde_web_raster_farbe",
+    options = WMSTileOptions(
+      format = "image/png",
+      transparent = FALSE,
+      version = "1.3.0"
+    ),
+    attribution = "© BKG, basemap.de"
+  ) %>%
+  # Heatmap darüber
+  addHeatmap(
+    data   = trips_start,
+    lng    = ~lon,
+    lat    = ~lat,
+    blur   = 30,
+    radius = 15,
+    max    = 0.05,
+    group  = "Tripstarts Entering New U5"
+  ) %>%
+  
+  # Heatmap 2: Gruppe B
+  addHeatmap(
+    data   = trips_end,
+    lng    = ~lon,
+    lat    = ~lat,
+    blur   = 30,
+    radius = 15,
+    max    = 0.05,
+    group  = "Tripsends Leaving New U5 B"
+  ) %>%
+    # Linie hinzufügen
+  addPolylines(
+    data   = u5_line,
+    group  = "Linie",
+    weight = 3,
+    color  = "red"
+  ) %>%
+      # Linie hinzufügen
+  addPolylines(
+    data   = u7,
+    group  = "Verlauf U7",
+    weight = 3,
+    color  = "#528dba"
+  ) %>%
+  
+  addPolylines(
+    data   = u9,
+    group  = "Verlauf U9",
+    weight = 3,
+    color  = "#f3791d"
+  ) %>%
+  
+  # Polygon hinzufügen
+  addPolygons(
+    data        = buffer,
+    group       = "Gebiet",
+    weight      = 2,
+    color       = "black",
+    fillColor   = "blue",
+    fillOpacity = 0.1
+  ) %>%
+   addMarkers(
+    data  = u5_stations,
+    group = "Marker",
+    popup = ~paste("Name:", Name)  # Attribut-Spalte 'name' z.B.
+  ) %>%
+  # Layer-Control zum An-/Ausschalten
+  addLayersControl(
+    overlayGroups = c("Tripstarts Entering New U5", "Tripsends Leaving New U5 B", "Verlauf U7", "Verlauf U9"),
+    options = layersControlOptions(collapsed = FALSE)
+  )
+```
+
+```{r}
+trips_smq <- trips_base %>%
+  left_join(trips_policy, by = c("trip_id"), suffix=c(".base", ".policy")) %>%
+  filter(grepl("^smq.+", trip_id)) %>% # filter out freight drivers
+  mutate(time_diff = trav_time.policy - trav_time.base) 
+
+persons_smq <- persons_base_case %>% 
+  left_join(persons_policy_case, by=c("person"), suffix=c(".base", ".policy")) %>% 
+  filter(grepl("^dng.+", person) | grepl("^smq.+", person)) %>% # filter out freight drivers
+  mutate(score_diff = executed_score.policy - executed_score.base)
+```
+
+
+
+#Analyse der ÖV-Linien
+## Welche Linien werden besonders häufig in Kombination mit der U5 genutzt?
+```{r}
+grouped_lines_u5_base <- legs_base_u5 %>%
+  #group_by(transit_line) %>%
+  #summarise(anzahl = n()) %>%
+  count(transit_line, name = "n_base")
+
+grouped_lines_u5_policy <- legs_policy_u5 %>%
+  #group_by(transit_line) %>%
+  #summarise(anzahl = n()) %>%
+  count(transit_line, name = "n_policy")
+```
+
+```{r}
+plot_transfers <- full_join(grouped_lines_u5_base, grouped_lines_u5_policy, by = "transit_line") %>%
+  replace_na(list(n_base = 0, n_policy = 0)) %>%
+mutate(line_short = sub("---.*$", "", transit_line))
+
+plot_transfers <- plot_transfers %>%
+  mutate(line_short = reorder(line_short, n_policy),
+         n_base = n_base * upscale_factor,
+         n_policy = n_policy * upscale_factor,
+         saldo = n_policy - n_base
+    ) %>%
+  group_by(line_short) %>%
+  summarise(n_base = sum(n_base),
+            n_policy = sum(n_policy),
+            saldo = sum(saldo)) %>%
+  mutate(
+    line_type = case_when(
+      str_detect(line_short, "^U")  ~ "U-Bahn",
+      str_detect(line_short, "^S")  ~ "S-Bahn",
+      str_detect(line_short, "^(RE|RB)") ~ "Regionalbahn",
+      str_detect(line_short, "^M4") ~ "Tram",
+      str_detect(line_short, "^(M|X|[0-9])") ~ "Bus",
+      
+      TRUE ~ "Sonstiges"
+    )) %>%
+  filter(line_short != "U5")
+  
+
+
+```
+
+```{r}
+plot_transfers <- plot_transfers %>%
+  mutate(line_short = reorder(line_short, saldo)) %>%
+  slice_max(saldo, prop = 0.05)
+
+p_lines <- ggplot(
+  data = plot_transfers,
+    aes(x = line_short, y = saldo, fill = line_type)
+  ) +
+  geom_col(
+    width = 0.8) +
+  geom_text(
+    aes(label = number(saldo, big.mark = ".", decimal.mark = ","),
+        y = 15000),
+    hjust = 1,
+    size = 3.5
+  )+
+  scale_fill_manual(
+    values = c(
+      "U-Bahn" = "#6CB2F0",
+      "S-Bahn" = "#009E73",
+      "Regionalbahn" = "#CC79A7",
+      "Bus" = "#FFC20A",
+      "Tram" = "#FF0000"
+    )) +
+  #scale_y_break(c(10000, 75000)) +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  coord_flip(clip = "off") +
+  labs(
+    x = "Linie",
+    y = "Saldo Legs",
+    fill = "Verkehrssystem"
+  ) +
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1)
+  ) 
+
+p_lines
+#ggsave("bilder/2026_Legs_pt_saldo_kombination_U5.png", plot = p_lines, dpi = 300)
+```
+
+## Analyse der Nutzung der ÖV-Linien
+
+```{r}
+#Liste der zu analysierenden ÖV-Linien
+u_bahnen <- c("U1", "U2", "U3", "U4", "U5", "U6", "U7", "U8", "U9")
+s_bahnen <- c("S41", "S42","S2", "S3", "S5", "S7","S9")
+regios <- c("RE1", "RE4", "RE8", "RB21")
+tram <- c("M10")
+bus <- c("109", "M21", "X21")
+
+
+filtered_legs_base <- legs_base_case %>%
+  mutate(line_short = sub("---.*$", "", transit_line)) %>%
+  filter(line_short %in% c(u_bahnen, s_bahnen, 
+                           regios, 
+                           bus))
+
+filtered_legs_policy <- legs_policy_case %>%
+  mutate(line_short = sub("---.*$", "", transit_line)) %>%
+  filter(line_short %in% c(u_bahnen, s_bahnen, 
+                           regios, 
+                           bus))
+
+
+df_gefiltert <- df %>%
+  mutate(
+    line_short = sub("---.*$", "", transit_line),
+    line_type = case_when(
+      line_short %in% u_bahnen ~ "U-Bahn",
+      line_short %in% s_bahnen ~ "S-Bahn",
+      line_short %in% regios ~ "Regionalbahn",
+      line_short %in% bus ~ "Bus",
+      TRUE ~ NA_character_
+    )
+  ) %>%
+  filter(!is.na(line_type))
+```
+
+```{r}
+base_counts <- filtered_legs_base %>%
+  count(line_short, name = "n_base")
+
+policy_counts <- filtered_legs_policy %>%
+  count(line_short, name = "n_policy")
+
+plot_df <- full_join(base_counts, policy_counts, by = "line_short") %>%
+  replace_na(list(n_base = 0, n_policy = 0))
+
+plot_df <- plot_df %>%
+  mutate(line_short = reorder(line_short, n_policy),
+         n_base = n_base * upscale_factor,
+         n_policy = n_policy * upscale_factor,
+         saldo = n_policy - n_base,
+         line_type = case_when(
+      line_short %in% u_bahnen ~ "U-Bahn",
+      line_short %in% s_bahnen ~ "S-Bahn",
+      line_short %in% regios ~ "Regionalbahn",
+      line_short %in% bus ~ "Bus",
+      TRUE ~ NA_character_
+    )
+    )
+```
+
+```{r}
+p_lines <- ggplot() +
+  # Hintergrund: Policy
+  geom_col(
+    data = plot_df,
+    aes(x = line_short, y = n_policy),
+    fill = "#0C7BDC",
+    alpha = 0.75,
+    width = 0.8
+  ) +
+  # Vordergrund: Base
+  geom_col(
+    data = plot_df,
+    aes(x = line_short, y = n_base),
+    fill = "#FFC20A",
+    alpha = 0.95,
+    width = 0.3
+  ) +
+  labs(
+    x = "Linie",
+    y = "Anzahl Legs",
+    title = "Vergleich der Legs nach Linie",
+    subtitle = "Blau = Planfall (Hintergrund), Gelb = Bezugsfall (Vordergrund)"
+  ) +
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1)
+  )
+
+p_lines
+#ggsave("bilder/2026_Legs_pt_total.png", plot = p_lines, dpi = 300)
+```
+```{r}
+plot_df <- plot_df %>%
+  mutate(line_short = reorder(line_short, saldo))
+
+p_lines <- ggplot(
+  data = plot_df,
+    aes(x = line_short, y = saldo, fill = line_type)
+  ) +
+  geom_col(
+    width = 0.8) +
+  geom_text(
+    aes(label = number(saldo, big.mark = ".", decimal.mark = ","),
+        y = 15000),
+    hjust = 1,
+    size = 3.5
+  )+
+  scale_fill_manual(
+    values = c(
+      "U-Bahn" = "#6CB2F0",
+      "S-Bahn" = "#009E73",
+      "Regionalbahn" = "#CC79A7",
+      "Bus" = "#FFC20A"
+    )) +
+  #scale_y_break(c(10000, 75000)) +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  coord_flip(clip = "off") +
+  labs(
+    x = "Linie",
+    y = "Saldo Legs",
+    fill = "Verkehrssystem"
+  ) +
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1)
+  ) 
+
+p_lines
+ggsave("bilder/2026_Legs_pt_saldo.png", plot = p_lines, dpi = 300)
+```
+
+```{r}
+plot_df_summary <- plot_df %>%
+  summarise(sum_negativ = sum(saldo[saldo < 0], na.rm = TRUE),
+            sum_positiv = sum(saldo[saldo > 0], na.rm = TRUE))
+  
+```
+Farbenbackup: 
+helles blua: #6CB2F0
+dunkleres blau: #0C7BDC
+
+# Haushaltsgrößengrafik
+```{r}
+#Hat nichts mit dem MATSIM-Output zu tun.
+
+data_demografiegrafik <- data.frame(
+  Kategorie = c("Berlin gesamt", "Direkte Umgebung SMQ", "Neubauquartiere"),
+  Haushaltsgröße   = c(2.07, 1.918, 2.183),
+  Anteil_u18   = c(0.167 ,0.163, 0.245),
+  Anteil_ü65   = c(0.191, 0.193, 0.062)
+)
+```
+
+```{r}
+data_long <- data_demografiegrafik %>%
+  pivot_longer(
+    cols = -Kategorie,
+    names_to = "Merkmal",
+    values_to = "Wert"
+  ) %>%
+  mutate(
+    Merkmal = factor(
+      Merkmal,
+      levels = c(
+        "Haushaltsgröße",
+        "Anteil_u18",
+        "Anteil_ü65"
+      ),
+      labels = c(
+        "Haushaltsgröße",
+        "Anteil U18",
+        "Anteil Ü65"
+      )
+    )
+  )
+ggplot(data_long,
+       aes(x = Kategorie,
+           y = Wert,
+           fill = Kategorie)) +
+  geom_col() +
+  facet_wrap(~Merkmal, scales = "free_y") +
+  theme_minimal() +
+  theme(
+    legend.position = "none",
+    axis.text.x = element_text(angle = 20, hjust = 1)
+  ) +
+  labs(
+    x = NULL,
+    y = NULL
+  )
+
+ggsave(
+  "bilder/2026_demografie_daten.png",
+  width = 10,
+  height = 4,   # kleiner machen
+  dpi = 300
+)
+```
+
+# Restliche Sachen
+## Activities
+
+```{r}
+activity_types <- trips_joined %>%
+  group_by(start_activity_type.base) %>%
+  summarise(anzahl = n())
+```
+Activities in MATSim:
+
+dining	
+edu_higher	
+edu_kiga
+edu_other	
+edu_primary	
+edu_secondary
+home	
+leisure	
+other
+outside_recreation	
+personal_business	
+shop_daily		
+shop_other
+transport
+work
+work_business
